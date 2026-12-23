@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wisemanjr4 <wisemanjr4@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:49:08 +0900
+Subject: [PATCH] SuperVertex: Isolate async tracker failures instead of
+ resending everything
+
+
+diff --git a/src/main/java/net/minecraft/server/level/ChunkMap.java b/src/main/java/net/minecraft/server/level/ChunkMap.java
+index ea0e88934d04b9819bcdf422a76738b8b3bb6148..e668dcdd7dcbebc38fa00bd1719d0af90fb2414c 100644
+--- a/src/main/java/net/minecraft/server/level/ChunkMap.java
++++ b/src/main/java/net/minecraft/server/level/ChunkMap.java
+@@ -153,6 +153,11 @@ public class ChunkMap extends ChunkStorage implements ChunkHolder.PlayerProvider
+     public final Int2ObjectMap<ChunkMap.TrackedEntity> entityMap;
+     // SuperVertex - async tracker: reusable snapshot buffer to avoid per-tick ArrayList allocation
+     private final java.util.ArrayList<TrackedEntity> trackerSnapshotBuffer = new java.util.ArrayList<>(256);
++    // SuperVertex start - async tracker: ワーカーからメインスレッドへ渡すもの
++    private final java.util.concurrent.ConcurrentLinkedQueue<ServerEntity> trackerPendingVelocity = new java.util.concurrent.ConcurrentLinkedQueue<>();
++    private final java.util.concurrent.ConcurrentLinkedQueue<ServerEntity> trackerFailures = new java.util.concurrent.ConcurrentLinkedQueue<>();
++    private boolean trackerHasMainThreadOnly = false;
++    // SuperVertex end
+     private final Long2ByteMap chunkTypeCache;
+     private final Long2LongMap chunkSaveCooldowns;
+     private final Queue<Runnable> unloadQueue;
+@@ -1268,16 +1273,49 @@ public class ChunkMap extends ChunkStorage implements ChunkHolder.PlayerProvider
+             trackerSnapshotBuffer.clear();
+             trackerSnapshotBuffer.addAll(this.entityMap.values());
+             java.util.List<TrackedEntity> snapshot = trackerSnapshotBuffer;
+-            try {
+-                dev.supervertex.SuperVertexThreadPool.TRACKER_POOL.submit(() ->
+-                    snapshot.parallelStream().forEach(tracker -> tracker.serverEntity.sendChanges())
+-                ).get();
+-            } catch (Exception e) {
+-                // フォールバック: メインスレッドで直接実行
++            // 失敗は対象ごとに受け止める。1 件の例外で全件を送り直すことはしない。
++            java.util.concurrent.ForkJoinTask<?> task = dev.supervertex.SuperVertexThreadPool.TRACKER_POOL.submit(() ->
++                snapshot.parallelStream().forEach(tracker -> {
++                    ServerEntity serverEntity = tracker.serverEntity;
++                    if (serverEntity.mainThreadOnly) return;
++                    try {
++                        serverEntity.sendChanges();
++                        // PlayerVelocityEvent は同期イベントなので、メインスレッドへ回す
++                        if (serverEntity.hasPendingVelocity()) this.trackerPendingVelocity.add(serverEntity);
++                    } catch (Throwable throwable) {
++                        LOGGER.error("Async tracker failed for {}. This entity will be tracked on the main thread from now on", tracker.entity, throwable);
++                        this.trackerFailures.add(serverEntity);
++                    }
++                })
++            );
++            // スナップショットを次の tick で再利用するため、割り込まれても必ず全件の終了を待つ
++            boolean interrupted = false;
++            while (true) {
++                try {
++                    task.get();
++                    break;
++                } catch (InterruptedException e) {
++                    interrupted = true;
++                } catch (java.util.concurrent.ExecutionException e) {
++                    LOGGER.error("Async tracker task failed", e);
++                    break;
++                }
++            }
++            if (interrupted) Thread.currentThread().interrupt();
++
++            ServerEntity pending;
++            while ((pending = this.trackerPendingVelocity.poll()) != null) {
++                pending.sendVelocity();
++            }
++            if (this.trackerHasMainThreadOnly) {
+                 for (TrackedEntity tracker : snapshot) {
+-                    tracker.serverEntity.sendChanges();
++                    if (tracker.serverEntity.mainThreadOnly) tracker.serverEntity.sendChanges();
+                 }
+             }
++            while ((pending = this.trackerFailures.poll()) != null) {
++                pending.switchToMainThread();
++                this.trackerHasMainThreadOnly = true;
++            }
+             return;
+         }
+         // SuperVertex end - parallel entity tracker sendChanges
+diff --git a/src/main/java/net/minecraft/server/level/ServerEntity.java b/src/main/java/net/minecraft/server/level/ServerEntity.java
+index 0edd767303c7bd8bb3980a7f4271d1c355eac449..91c3539888ccd5e827e02b7b482a32e6e28371a5 100644
+--- a/src/main/java/net/minecraft/server/level/ServerEntity.java
++++ b/src/main/java/net/minecraft/server/level/ServerEntity.java
+@@ -257,6 +257,25 @@ public class ServerEntity {
+         }
+ 
+         ++this.tickCount;
++        // SuperVertex start - async tracker: プレイヤーの速度変更はイベントを呼ぶため、メインスレッドで続きを行う
++        if (this.hasPendingVelocity() && !net.minecraft.server.MinecraftServer.getServer().isSameThread()) return;
++        this.sendVelocity();
++    }
++
++    /** 非同期で失敗した対象。以降はメインスレッドで処理する。 */
++    boolean mainThreadOnly = false;
++
++    boolean hasPendingVelocity() {
++        return this.entity.hurtMarked && this.entity instanceof ServerPlayer;
++    }
++
++    void switchToMainThread() {
++        this.mainThreadOnly = true;
++        this.teleportDelay = 400; // 途中まで送った可能性があるので、次回は絶対座標を送って合わせ直す
++    }
++
++    void sendVelocity() {
++        // SuperVertex end
+         if (this.entity.hurtMarked) {
+             // CraftBukkit start - Create PlayerVelocity event
+             boolean cancelled = false;

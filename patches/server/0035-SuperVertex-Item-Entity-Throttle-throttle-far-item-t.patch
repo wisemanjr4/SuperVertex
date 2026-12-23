@@ -6,10 +6,10 @@ Subject: [PATCH] SuperVertex: Item Entity Throttle - throttle far item
 
 
 diff --git a/src/main/java/dev/supervertex/SuperVertexConfig.java b/src/main/java/dev/supervertex/SuperVertexConfig.java
-index 7b7433282d7c3262c2726712fcfb57b7292f75c5..9b5c8ef90861a86bace3652ac206bcefffabfa7d 100644
+index 056f710605d331f90fe9b639fa0a97999feee934..9f1af6aafef4e7f78a43e9a770bbb1aaa39f754e 100644
 --- a/src/main/java/dev/supervertex/SuperVertexConfig.java
 +++ b/src/main/java/dev/supervertex/SuperVertexConfig.java
-@@ -415,6 +415,60 @@ public class SuperVertexConfig {
+@@ -431,6 +431,60 @@ public class SuperVertexConfig {
          if (hopperThrottleTickRate < 1) hopperThrottleTickRate = 1;
      }
  

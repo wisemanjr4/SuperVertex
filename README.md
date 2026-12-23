@@ -30,28 +30,28 @@ Vanilla → CraftBukkit → Spigot → Paper → Purpur → Plazma → SuperVert
 プレイヤーから遠いチャンクの `randomTickSpeed` を動的に削減します。
 広い view-distance 環境でのメインスレッド負荷削減に有効です（デフォルト無効）。
 
-- チャンク距離の計算結果はプレイヤー位置フィンガープリントでキャッシュ — プレイヤー静止中は全チャンク分の距離計算を完全スキップ
+- チャンク距離の計算結果をキャッシュ — プレイヤー静止中は全チャンク分の距離計算をスキップ
 - RCT 使用時はワーカー起動前にメインスレッドが一括プリコンピュート（ワーカーはキャッシュ参照のみ）
 
 ### その他の最適化
 
 | 最適化 | 内容 |
 |---|---|
-| Async Player Save | NBT スナップショットをメインスレッドで生成後、ディスク書き込みのみ非同期化 |
-| Mob Spawn Throttle | スポーン計算を複数 tick に分散（`createState` + `spawnForChunk` を両方スキップ） |
+| Async Player Save | NBT・統計・進捗の内容をメインスレッドで固定し、書き込みだけを専用キューで非同期化。同じプレイヤーの保存は必ず順番に実行し、終わるまで再ログインを待たせる。停止時は全件の完了を待つ |
+| Mob Spawn Throttle | スポーン抽選をチャンクごとに分散。抽選間隔が周期以上のカテゴリ（動物など）は間引かない |
 | Chunk Tick Spread | チャンク tick を複数 tick に分散してラグスパイクを平滑化 |
 | Skip Empty World Tick | プレイヤー不在ワールドの chunk tick を完全スキップ |
 | Per-Tick Permission Cache | 同一 tick 内のパーミッション判定をキャッシュして LuckPerms 負荷を削減 |
 | Entity Tracker Buffer Reuse | `processTrackQueue` の `ArrayList` を再利用バッファ化して GC 削減 |
 | Entity Deep Sleep | 長時間非アクティブエンティティの `inactiveTick()` 自体を 4 tick に 1 回に削減。EAR/DAB がゴールセレクターを間引くのに対し、fire tick・移動・属性更新等のエントリコストも削減 |
-| RCT Region Cache | XOR フィンガープリントでチャンクセット変化を検出。プレイヤー静止中は Union-Find 再計算を完全スキップ |
+| RCT Region Cache | ワールドごとに分割結果を保持し、対象チャンクが前 tick と同じなら Union-Find 再計算をスキップ |
 | RCT Dynamic Scheduling | AtomicInteger カウンタによる動的リージョン割り当て + メインスレッドによるワークスティーリング |
-| Dynamic Speed Cache | `computeAdjustedRandomTickSpeed` 結果をプレイヤー位置ハッシュでキャッシュ。静止中は全チャンクの距離計算をスキップ |
-| BE/Hopper Batch Tick | N tick に 1 回の active tick でまとめて N 回処理。tick 数は座標ハッシュで分散させラグスパイクを回避。バニラと同一挙動（線形操作はバッチでも等価） |
+| Dynamic Speed Cache | チャンクごとの速度計算をキャッシュ。プレイヤー位置・ゲームルール・設定のどれかが変わると作り直す |
+| BE/Hopper Batch Tick | 遠方の設備は飛ばした tick 数を覚えておき、当番の tick か近づいた時にその分だけ実行。合計の処理回数は毎 tick 処理と同じ。まとめて実行する間に隣の装置やプラグインの処理は挟まらないため、厳密なタイミングが必要なら無効にする |
 | Tick Phase Coordination | mob spawn・BE throttle・chunk tick・deep sleep の周期をずらし、同一 tick への集中を排除してスパイクを平滑化 |
 | O(1) BE Near-Player Check | tickBlockEntities() 冒頭で近傍チャンクの `LongOpenHashSet` を構築。per-BE の O(N_players) ループを O(1) ハッシュルックアップに置換 |
 | Item Entity Throttle | プレイヤーから遠いドロップアイテムの tick / inactiveTick を N tick に 1 回に削減。wall time 補正により despawn・pickupDelay はバニラ互換のまま |
-| Per-Tick EntitySelector Cache | 目的別セレクター（@a[team=...]等）の照会結果を 1 tick キャッシュし、dirty flag で無効化 |
+| Per-Tick EntitySelector Cache | セレクタの候補一覧を種類ごとに 1 tick 再利用。タグやスコアなどの条件は毎回評価する |
 | Async Tracker Teleport Fix | 乗客降車 teleport をメインスレッドへ遅延させ、非同期 tracker の AsyncCatcher 違反を解消 |
 | Attribute Map CME Fix | `dirtyAttributes` を `ConcurrentHashMap.KeySet` に変更し、非同期プラグイン起因の CME を防止 |
 | broadcastChanges Null Guard | RCT 環境下での non-full chunk への NPE をガード |
@@ -114,7 +114,7 @@ performance:
   # Deep Sleep 中のエンティティが inactiveTick() を呼ぶ間隔 (デフォルト: 4 tick に 1 回)
   entity-deep-sleep-tick-rate: 4
 
-  # Block Entity (furnace, hopper 等) の throttle を有効にするか
+  # Block Entity (furnace, brewing_stand, campfire 等) の throttle を有効にするか
   # プレイヤーから遠い BE を間引いて tick し、近くなったら通常に戻す
   block-entity-throttle: true
 
@@ -125,6 +125,7 @@ performance:
   block-entity-throttle-tick-rate: 4
 
   # Hopper throttle を有効にするか (block-entity-throttle と独立して設定可)
+  # false にすると距離に関係なく毎 tick 処理する。/sv reload で反映される
   hopper-throttle: true
 
   # Hopper throttle: 通常 tick するプレイヤー周辺の半径 (チャンク数)
@@ -144,10 +145,23 @@ performance:
   # Item throttle: 遠方アイテムを何 tick に 1 回 tick するか
   item-entity-throttle-tick-rate: 10
 
-  # 同一 tick 内の EntitySelector 結果をセレクタ文字列で再利用するか
-  # tag・スコア変更は無効化されないため、バニラ互換を優先して既定は false
+  # 同一 tick 内でセレクタの候補一覧を再利用するか
+  # タグやスコアなどの条件は毎回評価する
   entity-selector-cache: false
 ```
+
+`async-thread-pool-size` 以外は `/sv reload` で反映されます。近傍半径（`block-entity-` / `hopper-` / `item-entity-throttle-near-chunks`）の上限は 32 です。
+
+## コマンド
+
+権限は `supervertex.command`（または OP レベル 4）です。
+
+| コマンド | 内容 |
+|---|---|
+| `/sv reload` | 設定の再読み込み。ファイルが壊れている場合は現在の設定を維持する |
+| `/sv health` | 直近約 5 分の MSPT（p50・p95・p99・最大）、保存待ち、失敗件数 |
+| `/sv slow [件数]` | 25 ms 以上の同期タスクと 50 ms 以上の tick を、遅い順に表示 |
+| `/sv diagnostics` | 実際に使われている主な設定とスレッド数 |
 
 ---
 
@@ -225,6 +239,10 @@ git push origin main
 | 0033 | Per-tick EntitySelector キャッシュ（dirty flag で無効化） |
 | 0034 | 非同期 tracker の teleport 修正（乗客降車をメインスレッドへ遅延し AsyncCatcher 違反を解消） |
 | 0035 | Item Entity Throttle（遠方ドロップアイテムの tick を間引き・wall time 補正でバニラ互換 despawn） |
+| 0036 | プレイヤー保存の順序保証・専用キュー・停止時の完了待ち |
+| 0037 | 非同期 tracker の失敗を対象ごとに分離し、全件の再実行を廃止 |
+| 0038 | アイテムの二重間引き修正・設備の追い付き処理・当番計算の桁あふれ修正 |
+| 0039 | RCT・動的速度・スポーン・セレクタ・設定再読み込みの修正、スコア参照の軽量化、`/sv health` `/sv slow` `/sv diagnostics` の追加 |
 
 ---
 

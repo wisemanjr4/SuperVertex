@@ -1,0 +1,453 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wisemanjr4 <wisemanjr4@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:49:08 +0900
+Subject: [PATCH] SuperVertex: Order player saves per UUID on a dedicated queue
+
+
+diff --git a/src/main/java/dev/supervertex/PlayerSaveQueue.java b/src/main/java/dev/supervertex/PlayerSaveQueue.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e42af3b4f13b88e8599e1321fba1f5e9ab166963
+--- /dev/null
++++ b/src/main/java/dev/supervertex/PlayerSaveQueue.java
+@@ -0,0 +1,148 @@
++package dev.supervertex;
++
++import org.apache.logging.log4j.LogManager;
++import org.apache.logging.log4j.Logger;
++
++import java.util.List;
++import java.util.UUID;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.ExecutionException;
++import java.util.concurrent.Executor;
++import java.util.concurrent.Executors;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.TimeoutException;
++import java.util.concurrent.atomic.AtomicInteger;
++import java.util.concurrent.atomic.AtomicLong;
++
++/**
++ * プレイヤーデータの書き込みキュー。
++ *
++ * 同じ UUID の書き込みは必ず登録順に 1 つずつ実行する。
++ * エンティティトラッカーとはスレッドを共有しないので、ディスクが遅くても tick は待たされない。
++ * 渡す書き込み処理は、メインスレッドで固定済みのデータだけを参照すること。
++ */
++public final class PlayerSaveQueue {
++
++    @FunctionalInterface
++    public interface Write {
++        void run() throws Exception;
++    }
++
++    private static final Logger LOGGER = LogManager.getLogger("SuperVertex/PlayerSave");
++
++    public static final PlayerSaveQueue INSTANCE = new PlayerSaveQueue(createExecutor(), 3, 500L);
++
++    private final ConcurrentHashMap<UUID, CompletableFuture<Void>> pending = new ConcurrentHashMap<>();
++    private final AtomicLong failures = new AtomicLong();
++    private final Executor executor;
++    private final int maxAttempts;
++    private final long retryDelayMillis;
++
++    PlayerSaveQueue(Executor executor, int maxAttempts, long retryDelayMillis) {
++        this.executor = executor;
++        this.maxAttempts = maxAttempts;
++        this.retryDelayMillis = retryDelayMillis;
++    }
++
++    private static Executor createExecutor() {
++        AtomicInteger counter = new AtomicInteger();
++        return Executors.newFixedThreadPool(2, task -> {
++            Thread thread = new Thread(task, "supervertex-player-save-" + counter.getAndIncrement());
++            thread.setDaemon(true); // 停止時は drain() で完了を待つ
++            return thread;
++        });
++    }
++
++    /** 書き込みを登録する。先に登録された同じ UUID の書き込みがすべて終わってから実行される。 */
++    public CompletableFuture<Void> submit(UUID uuid, List<Write> writes) {
++        Runnable task = () -> {
++            for (Write write : writes) {
++                this.runWithRetry(uuid, write);
++            }
++        };
++        CompletableFuture<Void> future = this.pending.compute(uuid, (key, previous) -> previous == null
++            ? CompletableFuture.runAsync(task, this.executor)
++            : previous.handle((result, error) -> (Void) null).thenRunAsync(task, this.executor));
++        future.whenComplete((result, error) -> this.pending.remove(uuid, future));
++        return future;
++    }
++
++    private void runWithRetry(UUID uuid, Write write) {
++        for (int attempt = 1; ; attempt++) {
++            try {
++                write.run();
++                return;
++            } catch (Throwable error) {
++                if (attempt >= this.maxAttempts) {
++                    this.failures.incrementAndGet();
++                    LOGGER.error("Could not save data for player {} after {} attempts. The previous file is kept", uuid, attempt, error);
++                    return;
++                }
++                LOGGER.warn("Failed to save data for player {}, retrying ({}/{})", uuid, attempt, this.maxAttempts, error);
++            }
++            try {
++                Thread.sleep(this.retryDelayMillis);
++            } catch (InterruptedException ignored) {
++                // 残りの試行をすぐに行う
++            }
++        }
++    }
++
++    public boolean isPending(UUID uuid) {
++        CompletableFuture<Void> future = this.pending.get(uuid);
++        return future != null && !future.isDone();
++    }
++
++    /**
++     * 登録済みの書き込みが終わるまで待つ。登録は消さないので、時間切れになっても後続の順序は守られる。
++     *
++     * @return 期限内に終わったら true。false のときはディスク上のデータが古い
++     */
++    public boolean await(UUID uuid, long timeout, TimeUnit unit) {
++        CompletableFuture<Void> future = this.pending.get(uuid);
++        if (future == null) return true;
++        try {
++            future.get(timeout, unit);
++            return true;
++        } catch (TimeoutException error) {
++            return false;
++        } catch (InterruptedException error) {
++            Thread.currentThread().interrupt();
++            return future.isDone();
++        } catch (ExecutionException error) {
++            return true;
++        }
++    }
++
++    /** 期限なしで待つ。同期保存の前に使う。 */
++    public void join(UUID uuid) {
++        CompletableFuture<Void> future = this.pending.get(uuid);
++        if (future != null) future.handle((result, error) -> null).join();
++    }
++
++    /** サーバー停止時に、残っている書き込みがすべて終わるまで待つ。 */
++    public void drain() {
++        while (!this.pending.isEmpty()) {
++            CompletableFuture<?> all = CompletableFuture.allOf(this.pending.values().toArray(new CompletableFuture[0]))
++                .handle((result, error) -> null);
++            try {
++                all.get(10, TimeUnit.SECONDS);
++            } catch (TimeoutException error) {
++                LOGGER.warn("Still waiting for {} player save(s) to finish", this.pending.size());
++            } catch (InterruptedException ignored) {
++                // 保存を捨てないために待ち続ける
++            } catch (ExecutionException ignored) {
++                // handle() 済みなので発生しない
++            }
++        }
++    }
++
++    public int pendingCount() {
++        return this.pending.size();
++    }
++
++    public long failureCount() {
++        return this.failures.get();
++    }
++}
+diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/java/net/minecraft/server/MinecraftServer.java
+index 0c6482994ffd37ff83bc619206024395d393122e..2044ce7d7954b4e6af3049b8f8fb55bd0062bd99 100644
+--- a/src/main/java/net/minecraft/server/MinecraftServer.java
++++ b/src/main/java/net/minecraft/server/MinecraftServer.java
+@@ -974,6 +974,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             this.playerList.removeAll(this.isRestarting); // Paper
+             try { Thread.sleep(100); } catch (InterruptedException ex) {} // CraftBukkit - SPIGOT-625 - give server at least a chance to send packets
+         }
++        dev.supervertex.PlayerSaveQueue.INSTANCE.drain(); // SuperVertex - 残っているプレイヤー保存を待つ
+ 
+         MinecraftServer.LOGGER.info("Saving worlds");
+         Iterator iterator = this.getAllLevels().iterator();
+diff --git a/src/main/java/net/minecraft/server/PlayerAdvancements.java b/src/main/java/net/minecraft/server/PlayerAdvancements.java
+index 31129b7a4e325649830089a5422e3ccf9b5875a5..dfdc5b51d3baeb664b6773ee7dc79a35cde8ac57 100644
+--- a/src/main/java/net/minecraft/server/PlayerAdvancements.java
++++ b/src/main/java/net/minecraft/server/PlayerAdvancements.java
+@@ -180,7 +180,20 @@ public class PlayerAdvancements {
+     }
+ 
+     public void save() {
+-        if (org.spigotmc.SpigotConfig.disableAdvancementSaving) return; // Spigot
++        // SuperVertex start - async player save: 内容の固定と書き込みを分ける
++        dev.supervertex.PlayerSaveQueue.Write write = this.prepareSave();
++        if (write == null) return;
++        try {
++            write.run();
++        } catch (Exception exception) {
++            PlayerAdvancements.LOGGER.error("Couldn't save player advancements to {}", this.playerSavePath, exception);
++        }
++    }
++
++    @Nullable
++    public dev.supervertex.PlayerSaveQueue.Write prepareSave() {
++        if (org.spigotmc.SpigotConfig.disableAdvancementSaving) return null; // Spigot
++        // SuperVertex end
+         Map<ResourceLocation, AdvancementProgress> map = new LinkedHashMap();
+         Iterator iterator = this.progress.entrySet().iterator();
+ 
+@@ -197,30 +210,14 @@ public class PlayerAdvancements {
+ 
+         jsonelement.getAsJsonObject().addProperty("DataVersion", SharedConstants.getCurrentVersion().getDataVersion().getVersion());
+ 
+-        try {
++        // SuperVertex start - async player save
++        return () -> {
+             FileUtil.createDirectoriesSafe(this.playerSavePath.getParent());
+-            BufferedWriter bufferedwriter = Files.newBufferedWriter(this.playerSavePath, StandardCharsets.UTF_8);
+-
+-            try {
++            try (BufferedWriter bufferedwriter = Files.newBufferedWriter(this.playerSavePath, StandardCharsets.UTF_8)) {
+                 PlayerAdvancements.GSON.toJson(jsonelement, bufferedwriter);
+-            } catch (Throwable throwable) {
+-                if (bufferedwriter != null) {
+-                    try {
+-                        bufferedwriter.close();
+-                    } catch (Throwable throwable1) {
+-                        throwable.addSuppressed(throwable1);
+-                    }
+-                }
+-
+-                throw throwable;
+-            }
+-
+-            if (bufferedwriter != null) {
+-                bufferedwriter.close();
+             }
+-        } catch (IOException ioexception) {
+-            PlayerAdvancements.LOGGER.error("Couldn't save player advancements to {}", this.playerSavePath, ioexception);
+-        }
++        };
++        // SuperVertex end
+ 
+     }
+ 
+diff --git a/src/main/java/net/minecraft/server/network/ServerLoginPacketListenerImpl.java b/src/main/java/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
+index 6a17b2b1d2fc75b87b2683ffe033fdc111e5750c..a57f8fac0845a3590421cf50b00672fd4554e172 100644
+--- a/src/main/java/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
++++ b/src/main/java/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
+@@ -81,14 +81,15 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+         // Paper end
+         if (this.state == ServerLoginPacketListenerImpl.State.READY_TO_ACCEPT) {
+             // Paper start - prevent logins to be processed even though disconnect was called
+-            if (connection.isConnected()) {
++            // SuperVertex - 前回の保存が終わるまでは受け付けずに次の tick で再確認する（600 tick で slow_login）
++            if (connection.isConnected() && !dev.supervertex.PlayerSaveQueue.INSTANCE.isPending(net.minecraft.core.UUIDUtil.getOrCreatePlayerUUID(this.gameProfile))) {
+                 this.handleAcceptedLogin();
+             }
+             // Paper end
+         } else if (this.state == ServerLoginPacketListenerImpl.State.DELAY_ACCEPT) {
+             ServerPlayer entityplayer = this.server.getPlayerList().getPlayer(this.gameProfile.getId());
+ 
+-            if (entityplayer == null) {
++            if (entityplayer == null && !dev.supervertex.PlayerSaveQueue.INSTANCE.isPending(this.gameProfile.getId())) { // SuperVertex - 保存完了を待つ
+                 this.state = ServerLoginPacketListenerImpl.State.READY_TO_ACCEPT;
+                 this.placeNewPlayer(this.delayedAcceptPlayer);
+                 this.delayedAcceptPlayer = null;
+diff --git a/src/main/java/net/minecraft/server/players/PlayerList.java b/src/main/java/net/minecraft/server/players/PlayerList.java
+index 90a23d45967b10ae4ab94b3de85d2a1105df50e5..157d84ab0d5f6789c6ded74d60820fdac23d0581 100644
+--- a/src/main/java/net/minecraft/server/players/PlayerList.java
++++ b/src/main/java/net/minecraft/server/players/PlayerList.java
+@@ -197,11 +197,6 @@ public abstract class PlayerList {
+         String s = (String) optional.map(GameProfile::getName).orElse(gameprofile.getName());
+ 
+         usercache.add(gameprofile);
+-        // SuperVertex start - async player save: ログイン前に非同期セーブの完了を待機してデータ競合を防ぐ
+-        if (dev.supervertex.SuperVertexConfig.asyncPlayerSave) {
+-            this.playerIo.awaitPendingSave(player.getUUID());
+-        }
+-        // SuperVertex end - async player save
+         CompoundTag nbttagcompound = this.load(player);
+         ResourceKey resourcekey;
+         // CraftBukkit start - Better rename detection
+@@ -564,16 +559,19 @@ public abstract class PlayerList {
+         if (!player.getBukkitEntity().isPersistent()) return; // CraftBukkit
+         player.lastSave = MinecraftServer.currentTick; // Paper
+         // SuperVertex start - async player save
+-        if (dev.supervertex.SuperVertexConfig.asyncPlayerSave && !this.server.isStopped()) {
+-            this.playerIo.saveAsync(player);
++        if (dev.supervertex.SuperVertexConfig.asyncPlayerSave && !this.server.isStopped() && !this.server.hasStopped()) {
++            java.util.List<dev.supervertex.PlayerSaveQueue.Write> writes = new java.util.ArrayList<>(2);
+             ServerStatsCounter asyncStats = (ServerStatsCounter) player.getStats();
+             if (asyncStats != null) {
+-                dev.supervertex.SuperVertexThreadPool.TRACKER_POOL.submit(asyncStats::save);
++                dev.supervertex.PlayerSaveQueue.Write write = asyncStats.prepareSave();
++                if (write != null) writes.add(write);
+             }
+             PlayerAdvancements asyncAdv = (PlayerAdvancements) player.getAdvancements();
+             if (asyncAdv != null) {
+-                dev.supervertex.SuperVertexThreadPool.TRACKER_POOL.submit(asyncAdv::save);
++                dev.supervertex.PlayerSaveQueue.Write write = asyncAdv.prepareSave();
++                if (write != null) writes.add(write);
+             }
++            this.playerIo.saveAsync(player, writes);
+             return;
+         }
+         // SuperVertex end - async player save
+@@ -717,6 +715,13 @@ public abstract class PlayerList {
+             entityplayer.connection.disconnect(Component.translatable("multiplayer.disconnect.duplicate_login", org.plazmamc.plazma.util.Constants.EMPTY_OBJECT), org.bukkit.event.player.PlayerKickEvent.Cause.DUPLICATE_LOGIN); // Paper - kick event cause
+         }
+ 
++        // SuperVertex start - 直後の ServerPlayer 生成で統計・進捗を読むため、保存の完了を待つ
++        if (!dev.supervertex.PlayerSaveQueue.INSTANCE.await(uuid, 5, java.util.concurrent.TimeUnit.SECONDS)) {
++            loginlistener.disconnect(Component.literal("Your player data is still being saved. Please try again in a moment."));
++            return null;
++        }
++        // SuperVertex end
++
+         // Instead of kicking then returning, we need to store the kick reason
+         // in the event, check with plugins to see if it's ok, and THEN kick
+         // depending on the outcome.
+diff --git a/src/main/java/net/minecraft/stats/ServerStatsCounter.java b/src/main/java/net/minecraft/stats/ServerStatsCounter.java
+index 9501e5f25f5c4d3069e554d4dc82b0e094156682..9ff9d7fc0d66fa89be8474b2688acbb8e0682aac 100644
+--- a/src/main/java/net/minecraft/stats/ServerStatsCounter.java
++++ b/src/main/java/net/minecraft/stats/ServerStatsCounter.java
+@@ -77,6 +77,15 @@ public class ServerStatsCounter extends StatsCounter {
+ 
+     }
+ 
++    // SuperVertex start - async player save: 内容はメインスレッドで固定し、書き込みだけを返す
++    @javax.annotation.Nullable
++    public dev.supervertex.PlayerSaveQueue.Write prepareSave() {
++        if (org.spigotmc.SpigotConfig.disableStatSaving) return null;
++        final String json = this.toJson();
++        return () -> FileUtils.writeStringToFile(this.file, json);
++    }
++    // SuperVertex end
++
+     @Override
+     public void setValue(Player player, Stat<?> stat, int value) {
+         if ( org.spigotmc.SpigotConfig.disableStatSaving ) return; // Spigot
+diff --git a/src/main/java/net/minecraft/world/level/storage/PlayerDataStorage.java b/src/main/java/net/minecraft/world/level/storage/PlayerDataStorage.java
+index cf74a0a4fdc05f749defe0db16c10e507490e574..537953334900e16dfe9472b33c1f4a450458294c 100644
+--- a/src/main/java/net/minecraft/world/level/storage/PlayerDataStorage.java
++++ b/src/main/java/net/minecraft/world/level/storage/PlayerDataStorage.java
+@@ -23,10 +23,6 @@ public class PlayerDataStorage {
+ 
+     private static final Logger LOGGER = LogUtils.getLogger();
+     private final File playerDir;
+-    // SuperVertex start - async player save: track in-flight save futures per UUID
+-    public final java.util.concurrent.ConcurrentHashMap<java.util.UUID, java.util.concurrent.CompletableFuture<Void>> pendingAsyncSaves =
+-            new java.util.concurrent.ConcurrentHashMap<>();
+-    // SuperVertex end
+     protected final DataFixer fixerUpper;
+ 
+     public PlayerDataStorage(LevelStorageSource.LevelStorageAccess session, DataFixer dataFixer) {
+@@ -36,6 +32,7 @@ public class PlayerDataStorage {
+     }
+ 
+     public void save(Player player) {
++        dev.supervertex.PlayerSaveQueue.INSTANCE.join(player.getUUID()); // SuperVertex - 古い非同期保存に後から上書きされないようにする
+         if (org.spigotmc.SpigotConfig.disablePlayerDataSaving) return; // Spigot
+         try {
+             CompoundTag nbttagcompound = player.saveWithoutId(new CompoundTag());
+@@ -54,63 +51,42 @@ public class PlayerDataStorage {
+ 
+     // SuperVertex start - async player save
+     /**
+-     * メインスレッドでNBTスナップショットを生成し、ディスク書き込みを非同期スレッドで行う。
+-     * プレイヤーのログアウト処理のメインスレッドブロック時間を削減する。
++     * メインスレッドで NBT を固定し、ディスク書き込みを PlayerSaveQueue に任せる。
++     * extraWrites（統計・進捗）も同じ順番待ちに入れる。
+      */
+-    public void saveAsync(ServerPlayer player) {
+-        if (org.spigotmc.SpigotConfig.disablePlayerDataSaving) return;
+-        // スナップショットはメインスレッドで生成（スレッドセーフ）
+-        final CompoundTag snapshot;
+-        try {
+-            snapshot = player.saveWithoutId(new CompoundTag());
+-        } catch (Exception e) {
+-            PlayerDataStorage.LOGGER.warn("Failed to snapshot player data for {}, falling back to sync save", player.getScoreboardName(), e);
+-            this.save(player);
+-            return;
++    public void saveAsync(ServerPlayer player, java.util.List<dev.supervertex.PlayerSaveQueue.Write> extraWrites) {
++        final java.util.List<dev.supervertex.PlayerSaveQueue.Write> writes = new java.util.ArrayList<>(extraWrites.size() + 1);
++        if (!org.spigotmc.SpigotConfig.disablePlayerDataSaving) {
++            try {
++                final CompoundTag snapshot = player.saveWithoutId(new CompoundTag());
++                final String uuidStr = player.getStringUUID();
++                writes.add(() -> this.writeSnapshot(snapshot, uuidStr));
++            } catch (Exception e) {
++                PlayerDataStorage.LOGGER.warn("Failed to save player data for {}", player.getScoreboardName(), e);
++            }
+         }
+-        final java.util.UUID uuid = player.getUUID();
+-        final String uuidStr = player.getStringUUID();
+-        // ディスク書き込みのみ非同期で実行
+-        final Runnable write = () -> this.writeSnapshot(snapshot, uuidStr);
+-        // 同一UUIDの書き込みは直列化し、前の保存が未完了なら後ろに連結する（順序逆転・取りこぼし防止）
+-        final java.util.concurrent.CompletableFuture<Void> future = this.pendingAsyncSaves.compute(uuid, (k, prev) ->
+-            prev == null || prev.isDone()
+-                ? java.util.concurrent.CompletableFuture.runAsync(write, dev.supervertex.SuperVertexThreadPool.TRACKER_POOL)
+-                : prev.handle((v, ex) -> (Void) null).thenRunAsync(write, dev.supervertex.SuperVertexThreadPool.TRACKER_POOL));
+-        // 自分の登録だけを削除する（後発の保存の記録を消さない）
+-        future.whenComplete((v, ex) -> this.pendingAsyncSaves.remove(uuid, future));
++        writes.addAll(extraWrites);
++        if (!writes.isEmpty()) dev.supervertex.PlayerSaveQueue.INSTANCE.submit(player.getUUID(), writes);
+     }
+ 
+-    private void writeSnapshot(CompoundTag snapshot, String uuidStr) {
++    private void writeSnapshot(CompoundTag snapshot, String uuidStr) throws java.io.IOException {
++        File tempFile = File.createTempFile(uuidStr + "-", ".dat", this.playerDir);
+         try {
+-            File tempFile = File.createTempFile(uuidStr + "-", ".dat", this.playerDir);
+             NbtIo.writeCompressed(snapshot, tempFile);
+-            File target = new File(this.playerDir, uuidStr + ".dat");
+-            File backup = new File(this.playerDir, uuidStr + ".dat_old");
+-            Util.safeReplaceFile(target, tempFile, backup);
+-        } catch (Exception e) {
+-            PlayerDataStorage.LOGGER.warn("Failed to async write player data for {}", uuidStr, e);
+-        }
+-    }
+-
+-    /**
+-     * 指定UUIDの非同期セーブが進行中の場合、完了を待機する。
+-     * ログイン時に呼び出すことでデータ競合を防ぐ。
+-     */
+-    public void awaitPendingSave(java.util.UUID uuid) {
+-        java.util.concurrent.CompletableFuture<Void> pending = this.pendingAsyncSaves.remove(uuid);
+-        if (pending != null && !pending.isDone()) {
+-            try {
+-                pending.get(5, java.util.concurrent.TimeUnit.SECONDS);
+-            } catch (Exception e) {
+-                PlayerDataStorage.LOGGER.warn("Timed out waiting for async player save for {}", uuid, e);
+-            }
++            Util.safeReplaceFile(new File(this.playerDir, uuidStr + ".dat"), tempFile, new File(this.playerDir, uuidStr + ".dat_old"));
++        } finally {
++            tempFile.delete(); // 置換に成功していれば既に存在しない
+         }
+     }
+     // SuperVertex end - async player save
+ 
+     @Nullable
+     public CompoundTag load(Player player) {
++        // SuperVertex start - 保存が終わっていなければ、古いデータを読まずに中断する
++        if (!dev.supervertex.PlayerSaveQueue.INSTANCE.await(player.getUUID(), 5, java.util.concurrent.TimeUnit.SECONDS)) {
++            throw new IllegalStateException("Player data for " + player.getScoreboardName() + " is still being saved");
++        }
++        // SuperVertex end
+         CompoundTag nbttagcompound = null;
+ 
+         try {
+@@ -164,6 +140,11 @@ public class PlayerDataStorage {
+     // CraftBukkit start
+     public CompoundTag getPlayerData(String s) {
+         try {
++            // SuperVertex start - 保存中なら完了を待つ
++            if (!dev.supervertex.PlayerSaveQueue.INSTANCE.await(java.util.UUID.fromString(s), 5, java.util.concurrent.TimeUnit.SECONDS)) {
++                PlayerDataStorage.LOGGER.warn("Player data for {} is still being saved, reading the previous file", s);
++            }
++            // SuperVertex end
+             File file1 = new File(this.playerDir, s + ".dat");
+ 
+             if (file1.exists()) {

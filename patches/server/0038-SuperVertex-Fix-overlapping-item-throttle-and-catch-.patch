@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wisemanjr4 <wisemanjr4@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:49:09 +0900
+Subject: [PATCH] SuperVertex: Fix overlapping item throttle and catch up
+ skipped block entity ticks
+
+
+diff --git a/src/main/java/dev/supervertex/BatchedTicker.java b/src/main/java/dev/supervertex/BatchedTicker.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..aea528279b5df76286ffbb18cc1bef2dd9713957
+--- /dev/null
++++ b/src/main/java/dev/supervertex/BatchedTicker.java
+@@ -0,0 +1,16 @@
++package dev.supervertex;
++
++/**
++ * 飛ばした tick 数を自分で覚えておく Block Entity ticker。
++ *
++ * 遠方で飛ばした分だけを後で実行するので、プレイヤーが近づいたり離れたりしても
++ * 合計の実行回数は毎 tick 処理した場合と一致する。
++ */
++public interface BatchedTicker {
++
++    /** 今 tick を飛ばしたことを記録する。 */
++    void skipTick();
++
++    /** 飛ばした tick 数を返し、記録を 0 に戻す。 */
++    int takeSkippedTicks();
++}
+diff --git a/src/main/java/dev/supervertex/SuperVertexTickScheduler.java b/src/main/java/dev/supervertex/SuperVertexTickScheduler.java
+index 2310f81bf8903d80fac50a14989ba71bdaeb6326..2c0b4ebc735c6100d5988e88be98a5d1d96c2afd 100644
+--- a/src/main/java/dev/supervertex/SuperVertexTickScheduler.java
++++ b/src/main/java/dev/supervertex/SuperVertexTickScheduler.java
+@@ -58,6 +58,7 @@ public final class SuperVertexTickScheduler {
+      */
+     public static boolean isActiveTick(int hash, int phaseOffset, int period, long currentTick) {
+         if (period <= 1) return true;
+-        return (currentTick % period) == ((Math.abs(hash) + phaseOffset) % period);
++        // int のままだと位相の加算で桁あふれし、当番が永久に来ない座標ができる
++        return Math.floorMod(currentTick, period) == (int) ((Math.abs((long) hash) + phaseOffset) % period);
+     }
+ }
+diff --git a/src/main/java/net/minecraft/server/level/ServerLevel.java b/src/main/java/net/minecraft/server/level/ServerLevel.java
+index 0ce0061a1e3b8ca5a78bb4cf876bc12734e932c5..63916c52f2e2c03ffdd7401c1359ca63b5027df4 100644
+--- a/src/main/java/net/minecraft/server/level/ServerLevel.java
++++ b/src/main/java/net/minecraft/server/level/ServerLevel.java
+@@ -1523,6 +1523,7 @@ public class ServerLevel extends Level implements WorldGenLevel {
+             // Exempt: entities with active immunity (in combat, recently targeted, etc.)
+             final long _inactiveDuration = net.minecraft.server.MinecraftServer.currentTick - entity.activatedTick;
+             if (!dev.supervertex.SuperVertexConfig.entityDeepSleep
++                    || (dev.supervertex.SuperVertexConfig.itemEntityThrottle && entity instanceof net.minecraft.world.entity.item.ItemEntity) // 専用の間引きと重ねると当番が揃わない
+                     || entity.activatedImmunityTick >= net.minecraft.server.MinecraftServer.currentTick
+                     || _inactiveDuration < dev.supervertex.SuperVertexConfig.entityDeepSleepMinInactiveTicks
+                     || dev.supervertex.SuperVertexTickScheduler.isActiveTick(
+diff --git a/src/main/java/net/minecraft/world/level/Level.java b/src/main/java/net/minecraft/world/level/Level.java
+index b309ddca50b2747b618f0e73e4c65d30d6c34f72..554d2e44c96766d213c49df50da00f823760f4e6 100644
+--- a/src/main/java/net/minecraft/world/level/Level.java
++++ b/src/main/java/net/minecraft/world/level/Level.java
+@@ -1034,31 +1034,21 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+     private final it.unimi.dsi.fastutil.longs.LongOpenHashSet _hopperNearChunkSet = new it.unimi.dsi.fastutil.longs.LongOpenHashSet(256, 0.5f);
+ 
+     /**
+-     * Block Entity のバッチ tick 数を返す。
++     * この Block Entity を今 tick に処理するか。false なら飛ばし、飛ばした回数は ticker 側が覚えておく。
+      *
+-     * 戻り値の意味:
+-     *   1          = 通常通り 1 回 tick（プレイヤー近傍 or 対象外 BE）
+-     *   tickRate   = バッチ tick（遠方 BE の当番 tick: tickRate 回まとめて実行）
+-     *   0          = 今 tick はスキップ（遠方 BE の非当番 tick）
++     * 対象:
++     *   furnace / blast_furnace / smoker / brewing_stand / campfire → block-entity-throttle で切り替え
++     *   hopper → hopper-throttle で切り替え（false なら距離に関係なく毎 tick 処理）
+      *
+-     * バッチ tick の利点:
+-     *   溶鉱炉・醸造台・ホッパー等のロジックは線形（毎 tick 固定量加算/減算）なので、
+-     *   N tick 分をまとめて実行しても N 回個別実行と結果が同一になる。
+-     *   例: ホッパーは cooldown を毎 sub-tick で普通に減算するため、
+-     *       バッチ実行でも合計 8 real-tick で 1 アイテム転送 = バニラ完全互換。
+-     *   → ゲーム挙動を変えずにループオーバーヘッドだけを削減できる。
+-     *
+-     * 対象 BE:
+-     *   furnace / blast_furnace / smoker / brewing_stand / campfire / soul_campfire
+-     *   → blockEntityThrottle 設定で制御
+-     *   hopper → hopperThrottle 設定で制御（保守的なデフォルト tickRate=2）
++     * まとめて実行する間、隣のブロックやプラグインの処理は挟まらない。
++     * 厳密なタイミングが必要な装置を遠方で動かすなら、無効にすること。
+      */
+-    private int getBlockEntityTickBatch(TickingBlockEntity tbe) {
++    private boolean shouldTickBlockEntityNow(TickingBlockEntity tbe) {
+         final String type = tbe.getType();
+         final boolean isHopper = "minecraft:hopper".equals(type);
+         final boolean isSafeBe;
+         if (isHopper) {
+-            if (!dev.supervertex.SuperVertexConfig.hopperThrottle) return 1;
++            if (!dev.supervertex.SuperVertexConfig.hopperThrottle) return true;
+             isSafeBe = true;
+         } else if (dev.supervertex.SuperVertexConfig.blockEntityThrottle) {
+             isSafeBe = "minecraft:furnace".equals(type)
+@@ -1068,9 +1058,9 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+                     || "minecraft:campfire".equals(type)
+                     || "minecraft:soul_campfire".equals(type);
+         } else {
+-            return 1;
++            return true;
+         }
+-        if (!isSafeBe) return 1;
++        if (!isSafeBe) return true;
+ 
+         // プレイヤー近接チェック: 事前構築セットで O(1) ルックアップ
+         // O(N_players) ループを排除し、全 BE × 全プレイヤーの組み合わせコストをゼロにする。
+@@ -1078,20 +1068,17 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+         final long _chunkKey = net.minecraft.world.level.ChunkPos.asLong(
+                 net.minecraft.core.SectionPos.blockToSectionCoord(pos.getX()),
+                 net.minecraft.core.SectionPos.blockToSectionCoord(pos.getZ()));
+-        if ((isHopper ? _hopperNearChunkSet : _beNearChunkSet).contains(_chunkKey)) return 1;
++        if ((isHopper ? _hopperNearChunkSet : _beNearChunkSet).contains(_chunkKey)) return true;
+ 
+         // 遠方 — 座標ハッシュで当番 tick を決定してスタガリング
+         final int tickRate = isHopper
+                 ? dev.supervertex.SuperVertexConfig.hopperThrottleTickRate
+                 : dev.supervertex.SuperVertexConfig.blockEntityThrottleTickRate;
+         final long currentTick = net.minecraft.server.MinecraftServer.currentTick;
+-        if (dev.supervertex.SuperVertexTickScheduler.isActiveTick(
++        return dev.supervertex.SuperVertexTickScheduler.isActiveTick(
+                 pos.hashCode(),
+                 dev.supervertex.SuperVertexTickScheduler.PHASE_BE_THROTTLE,
+-                tickRate, currentTick)) {
+-            return tickRate; // 当番 tick: tickRate 回分まとめて実行
+-        }
+-        return 0; // 非当番 tick: スキップ
++                tickRate, currentTick);
+     }
+     // SuperVertex end - Block Entity Throttle / Hopper Throttle
+ 
+@@ -1168,12 +1155,15 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+                 toRemove.add(tickingblockentity); // Paper - use removeAll
+                 // Spigot end
+             } else if (this.shouldTickBlocksAt(tickingblockentity.getPos())) {
+-                // SuperVertex start - BE/Hopper Throttle: バッチ tick
+-                // 遠方 BE は tickRate 回分まとめて実行（当番 tick のみ）、挙動はバニラ完全互換。
+-                // 近傍 BE は batchCount=1 で通常通り実行。
+-                final int _batchCount = getBlockEntityTickBatch(tickingblockentity);
+-                for (int _b = 0; _b < _batchCount; _b++) {
++                // SuperVertex start - BE/Hopper Throttle: 飛ばした分だけ、当番の tick か近づいた時に追い付かせる
++                if (!(tickingblockentity instanceof dev.supervertex.BatchedTicker batched)) {
+                     tickingblockentity.tick();
++                } else if (this.shouldTickBlockEntityNow(tickingblockentity)) {
++                    for (int remaining = batched.takeSkippedTicks() + 1; remaining > 0 && !tickingblockentity.isRemoved(); remaining--) {
++                        tickingblockentity.tick();
++                    }
++                } else {
++                    batched.skipTick();
+                 }
+                 // SuperVertex end
+                 // Paper start - execute chunk tasks during tick
+diff --git a/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java b/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java
+index e9d92bf484fb0d2fcb66a7c424eced109bfa031d..ac0c9fc60cab82937facefe080b7b2faebb41d0f 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -1260,15 +1260,31 @@ public class LevelChunk extends ChunkAccess {
+         private EntityCreationType() {}
+     }
+ 
+-    private class RebindableTickingBlockEntityWrapper implements TickingBlockEntity {
++    private class RebindableTickingBlockEntityWrapper implements TickingBlockEntity, dev.supervertex.BatchedTicker { // SuperVertex
+ 
+         private TickingBlockEntity ticker;
++        // SuperVertex start - BE/Hopper Throttle
++        private int skippedTicks;
++
++        @Override
++        public void skipTick() {
++            this.skippedTicks++;
++        }
++
++        @Override
++        public int takeSkippedTicks() {
++            final int skipped = this.skippedTicks;
++            this.skippedTicks = 0;
++            return skipped;
++        }
++        // SuperVertex end
+ 
+         RebindableTickingBlockEntityWrapper(TickingBlockEntity tickingblockentity) {
+             this.ticker = tickingblockentity;
+         }
+ 
+         void rebind(TickingBlockEntity wrapped) {
++            if (!wrapped.getType().equals(this.ticker.getType())) this.skippedTicks = 0; // SuperVertex - 別の設備に引き継がない
+             this.ticker = wrapped;
+         }
+ 

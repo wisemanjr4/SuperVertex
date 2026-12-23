@@ -1,0 +1,1246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wisemanjr4 <wisemanjr4@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:04:21 +0900
+Subject: [PATCH] SuperVertex: Fix optional optimisations, add tick monitoring
+
+RCT region cache and deferred queues, dynamic random tick speed, spawn turns, selector cache, config reload and score lookups. Adds /sv health, slow and diagnostics.
+
+diff --git a/src/main/java/dev/supervertex/PlayerSaveQueue.java b/src/main/java/dev/supervertex/PlayerSaveQueue.java
+index e42af3b4f13b88e8599e1321fba1f5e9ab166963..ed15e8be42a680809a69506adadebd5921093861 100644
+--- a/src/main/java/dev/supervertex/PlayerSaveQueue.java
++++ b/src/main/java/dev/supervertex/PlayerSaveQueue.java
+@@ -33,7 +33,10 @@ public final class PlayerSaveQueue {
+ 
+     public static final PlayerSaveQueue INSTANCE = new PlayerSaveQueue(createExecutor(), 3, 500L);
+ 
+-    private final ConcurrentHashMap<UUID, CompletableFuture<Void>> pending = new ConcurrentHashMap<>();
++    private final ConcurrentHashMap<UUID, Pending> pending = new ConcurrentHashMap<>();
++    /** since は、この UUID で最初に未完了になった書き込みの登録時刻。 */
++    private record Pending(CompletableFuture<Void> future, long since) {}
++
+     private final AtomicLong failures = new AtomicLong();
+     private final Executor executor;
+     private final int maxAttempts;
+@@ -61,11 +64,11 @@ public final class PlayerSaveQueue {
+                 this.runWithRetry(uuid, write);
+             }
+         };
+-        CompletableFuture<Void> future = this.pending.compute(uuid, (key, previous) -> previous == null
+-            ? CompletableFuture.runAsync(task, this.executor)
+-            : previous.handle((result, error) -> (Void) null).thenRunAsync(task, this.executor));
+-        future.whenComplete((result, error) -> this.pending.remove(uuid, future));
+-        return future;
++        Pending entry = this.pending.compute(uuid, (key, previous) -> previous == null || previous.future.isDone()
++            ? new Pending(CompletableFuture.runAsync(task, this.executor), System.nanoTime())
++            : new Pending(previous.future.handle((result, error) -> (Void) null).thenRunAsync(task, this.executor), previous.since));
++        entry.future.whenComplete((result, error) -> this.pending.remove(uuid, entry));
++        return entry.future;
+     }
+ 
+     private void runWithRetry(UUID uuid, Write write) {
+@@ -90,8 +93,8 @@ public final class PlayerSaveQueue {
+     }
+ 
+     public boolean isPending(UUID uuid) {
+-        CompletableFuture<Void> future = this.pending.get(uuid);
+-        return future != null && !future.isDone();
++        Pending entry = this.pending.get(uuid);
++        return entry != null && !entry.future.isDone();
+     }
+ 
+     /**
+@@ -100,8 +103,10 @@ public final class PlayerSaveQueue {
+      * @return 期限内に終わったら true。false のときはディスク上のデータが古い
+      */
+     public boolean await(UUID uuid, long timeout, TimeUnit unit) {
+-        CompletableFuture<Void> future = this.pending.get(uuid);
+-        if (future == null) return true;
++        Pending entry = this.pending.get(uuid);
++        if (entry == null || entry.future.isDone()) return true;
++        CompletableFuture<Void> future = entry.future;
++        final long start = System.nanoTime();
+         try {
+             future.get(timeout, unit);
+             return true;
+@@ -112,19 +117,24 @@ public final class PlayerSaveQueue {
+             return future.isDone();
+         } catch (ExecutionException error) {
+             return true;
++        } finally {
++            TickMonitor.addWait(TickMonitor.Wait.PLAYER_SAVE, System.nanoTime() - start);
+         }
+     }
+ 
+     /** 期限なしで待つ。同期保存の前に使う。 */
+     public void join(UUID uuid) {
+-        CompletableFuture<Void> future = this.pending.get(uuid);
+-        if (future != null) future.handle((result, error) -> null).join();
++        Pending entry = this.pending.get(uuid);
++        if (entry == null || entry.future.isDone()) return;
++        final long start = System.nanoTime();
++        entry.future.handle((result, error) -> null).join();
++        TickMonitor.addWait(TickMonitor.Wait.PLAYER_SAVE, System.nanoTime() - start);
+     }
+ 
+     /** サーバー停止時に、残っている書き込みがすべて終わるまで待つ。 */
+     public void drain() {
+         while (!this.pending.isEmpty()) {
+-            CompletableFuture<?> all = CompletableFuture.allOf(this.pending.values().toArray(new CompletableFuture[0]))
++            CompletableFuture<?> all = CompletableFuture.allOf(this.pending.values().stream().map(Pending::future).toArray(CompletableFuture[]::new))
+                 .handle((result, error) -> null);
+             try {
+                 all.get(10, TimeUnit.SECONDS);
+@@ -142,6 +152,13 @@ public final class PlayerSaveQueue {
+         return this.pending.size();
+     }
+ 
++    public long oldestPendingMillis() {
++        final long now = System.nanoTime();
++        long oldest = 0L;
++        for (Pending entry : this.pending.values()) oldest = Math.max(oldest, now - entry.since);
++        return TimeUnit.NANOSECONDS.toMillis(oldest);
++    }
++
+     public long failureCount() {
+         return this.failures.get();
+     }
+diff --git a/src/main/java/dev/supervertex/RegionizedChunkTicker.java b/src/main/java/dev/supervertex/RegionizedChunkTicker.java
+index 2214fc1927a06a6e9a3507a1060f57f6cf848848..00ecb21c838ad3f58fa8cd95c8572305ad06938d 100644
+--- a/src/main/java/dev/supervertex/RegionizedChunkTicker.java
++++ b/src/main/java/dev/supervertex/RegionizedChunkTicker.java
+@@ -80,18 +80,30 @@ public final class RegionizedChunkTicker {
+     // リージョンキャッシュ — チャンクセットが変わらない限り Union-Find を再計算しない
+     // =========================================================
+     // プレイヤーが動いていなければ tick 対象チャンクセットは毎 tick 同じ。
+-    // フィンガープリント（サイズ + 全 ChunkPos XOR）が前 tick と一致したらキャッシュを返す。
+-    private static long   cachedFingerprint = Long.MIN_VALUE;
+-    private static List<List<LevelChunk>> cachedRegions = null;
++    // 座標のハッシュでは別ワールドや再ロード後のチャンクを区別できないため、
++    // ワールドごとに持ち、前回の入力とインスタンスを 1 つずつ比べる。
++
++    /** 1 ワールド分のリージョン分割結果。 */
++    public static final class RegionCache {
++        private final ArrayList<LevelChunk> input = new ArrayList<>(256);
++        private int minRegionSize = -1;
++        private List<List<LevelChunk>> regions = null;
++
++        private boolean matches(List<LevelChunk> chunks, int minRegionSize) {
++            final int size = chunks.size();
++            if (this.regions == null || this.minRegionSize != minRegionSize || this.input.size() != size) return false;
++            for (int i = 0; i < size; i++) {
++                if (this.input.get(i) != chunks.get(i)) return false;
++            }
++            return true;
++        }
+ 
+-    /** チャンクリストのフィンガープリントを O(N) で計算する。順序不変の XOR ベース。 */
+-    private static long computeFingerprint(List<LevelChunk> chunks, int size) {
+-        long fp = size;
+-        for (int i = 0; i < size; i++) {
+-            // ChunkPos.toLong() は (x << 32 | z) 形式の一意な long
+-            fp ^= Long.rotateLeft(chunks.get(i).getPos().toLong(), i & 63);
++        private void store(List<LevelChunk> chunks, int minRegionSize, List<List<LevelChunk>> regions) {
++            this.input.clear();
++            this.input.addAll(chunks);
++            this.minRegionSize = minRegionSize;
++            this.regions = regions;
+         }
+-        return fp;
+     }
+ 
+     /**
+@@ -99,7 +111,7 @@ public final class RegionizedChunkTicker {
+      * チャンクセットが前 tick から変わっていない場合はキャッシュを返し Union-Find をスキップする。
+      * 返却リストの各要素が 1 リージョンのチャンク一覧。
+      */
+-    public static List<List<LevelChunk>> buildRegions(List<LevelChunk> chunks) {
++    public static List<List<LevelChunk>> buildRegions(List<LevelChunk> chunks, RegionCache cache) {
+         int size = chunks.size();
+         if (size == 0) return Collections.emptyList();
+         if (size == 1) return Collections.singletonList(chunks);
+@@ -108,12 +120,8 @@ public final class RegionizedChunkTicker {
+             return Collections.singletonList(chunks);
+         }
+ 
+-        // SuperVertex - リージョンキャッシュ: チャンクセットが前 tick と同じなら Union-Find をスキップ
+-        // プレイヤーが移動しない限りチャンクセットは変わらない。O(N) の XOR フィンガープリントで判定。
+-        final long fp = computeFingerprint(chunks, size);
+-        if (fp == cachedFingerprint && cachedRegions != null) {
+-            return cachedRegions;
+-        }
++        final int minSize = SuperVertexConfig.rctMinRegionSize;
++        if (cache.matches(chunks, minSize)) return cache.regions;
+ 
+         // チャンク位置 → インデックスの高速マップ（再利用バッファ）
+         reusePosIdx.clear();
+@@ -158,7 +166,6 @@ public final class RegionizedChunkTicker {
+         // 小リージョンをメインスレッド region (index 0) にマージし、
+         // ForkJoinPool 起動コスト > 並列化利益 になるケースを排除する。
+         // 残ったリージョンはサイズ降順で並べ負荷を均等化する。
+-        final int minSize = SuperVertexConfig.rctMinRegionSize;
+         List<LevelChunk> mainRegion = null; // メインスレッド用（小リージョン集積）
+         List<List<LevelChunk>> workerRegions = new ArrayList<>(reuseRegionMap.size());
+         for (List<LevelChunk> region : reuseRegionMap.values()) {
+@@ -187,15 +194,7 @@ public final class RegionizedChunkTicker {
+         }
+         // workerRegions[0] がメインスレッド、[1..] がワーカー
+ 
+-        if (workerRegions.size() == 1) {
+-            // ワーカーゼロ → 逐次実行
+-            cachedFingerprint = fp;
+-            cachedRegions = workerRegions;
+-            return workerRegions;
+-        }
+-        // キャッシュ更新してから返す
+-        cachedFingerprint = fp;
+-        cachedRegions = workerRegions;
++        cache.store(chunks, minSize, workerRegions);
+         return workerRegions;
+     }
+ 
+@@ -204,20 +203,10 @@ public final class RegionizedChunkTicker {
+     // =========================================================
+ 
+     /**
+-     * ワーカースレッドが「メインスレッドで実行してほしい randomTick」を積むキュー。
+-     * tickChunkRandomOnly() が IN_RCT_CONTEXT == true のとき、
+-     * Bukkit イベントを発火する unsafe ブロックをここに積む。
+-     * tickRegionsParallel の latch.await() 後にメインスレッドでドレインする。
+-     */
+-    public static final ThreadLocal<java.util.ArrayDeque<Runnable>> RCT_DEFERRED =
+-            ThreadLocal.withInitial(java.util.ArrayDeque::new);
+-
+-    /**
+-     * 全ワーカーの RCT_DEFERRED キューをまとめるグローバルコレクション。
+-     * ワーカー起動時に登録し、ドレイン後にクリアする。
++     * ワーカーが「メインスレッドで実行してほしい randomTick」を積むキュー。
++     * 同じスレッドが複数のタスクを受け持つことがあるので、タスクごとに新しいキューを割り当てる。
+      */
+-    public static final java.util.concurrent.ConcurrentLinkedQueue<java.util.ArrayDeque<Runnable>> ALL_DEFERRED =
+-            new java.util.concurrent.ConcurrentLinkedQueue<>();
++    public static final ThreadLocal<java.util.ArrayDeque<Runnable>> RCT_DEFERRED = new ThreadLocal<>();
+ 
+     // =========================================================
+     // ブロック安全性キャッシュ — 22回 instanceof → 1回配列アクセスに最適化
+@@ -330,7 +319,7 @@ public final class RegionizedChunkTicker {
+      *
+      * Phase 2 対応:
+      *   ワーカーは unsafe ブロックの randomTick を RCT_DEFERRED に積む。
+-     *   latch.await() 完了後にメインスレッドで ALL_DEFERRED をドレインし、
++     *   全ワーカーの終了を確認してからメインスレッドで実行し、
+      *   全 Bukkit イベントをメインスレッドで正しく発火する。
+      *
+      * 動的スケジューリング:
+@@ -361,13 +350,14 @@ public final class RegionizedChunkTicker {
+         final java.util.concurrent.atomic.AtomicReference<Throwable> firstError =
+                 new java.util.concurrent.atomic.AtomicReference<>();
+ 
++        final List<java.util.ArrayDeque<Runnable>> deferredQueues = new ArrayList<>(workerCount);
++
+         for (int i = 0; i < workerCount; i++) {
++            final java.util.ArrayDeque<Runnable> deferred = new java.util.ArrayDeque<>();
++            deferredQueues.add(deferred);
+             SuperVertexThreadPool.RCT_POOL.execute(() -> {
+                 IN_RCT_CONTEXT.set(true);
+-                // Phase 2: ワーカーの Deferred キューをグローバルに登録（スレッドごとに 1 回）
+-                java.util.ArrayDeque<Runnable> deferred = RCT_DEFERRED.get();
+-                deferred.clear(); // 前回の残留を除去
+-                ALL_DEFERRED.add(deferred);
++                RCT_DEFERRED.set(deferred);
+                 try {
+                     // 空き次第カウンタから次のリージョンを取得して処理
+                     int idx;
+@@ -380,37 +370,39 @@ public final class RegionizedChunkTicker {
+                     firstError.compareAndSet(null, t);
+                 } finally {
+                     IN_RCT_CONTEXT.set(false);
++                    RCT_DEFERRED.remove();
+                     latch.countDown();
+                 }
+             });
+         }
+ 
+-        // メインスレッドは regions[0] をそのまま処理（IN_RCT_CONTEXT = false のまま）
+-        // → unsafe ブロックも即時実行されるため Defer 不要
+-        for (LevelChunk chunk : regions.get(0)) {
+-            tickAction.accept(chunk);
+-        }
+-        // メインスレッドもカウンタから残りリージョンを盗む（ワークスティーリング参加）
+-        // IN_RCT_CONTEXT = false のまま → unsafe ブロックは即時実行
+-        {
+-            int idx;
+-            while ((idx = nextRegionIdx.getAndIncrement()) < totalRegions) {
++        try {
++            // メインスレッドは regions[0] を処理し、終わったら残りのリージョンも引き受ける。
++            // IN_RCT_CONTEXT = false のままなので、unsafe ブロックもその場で実行される。
++            for (int idx = 0; idx < totalRegions; idx = nextRegionIdx.getAndIncrement()) {
+                 for (LevelChunk chunk : regions.get(idx)) {
+                     tickAction.accept(chunk);
+                 }
+             }
+-        }
+-
+-        // 全ワーカーの完了を待機
+-        try {
+-            latch.await();
+-        } catch (InterruptedException e) {
+-            Thread.currentThread().interrupt();
++        } finally {
++            // 例外や割り込みがあっても、ワーカーが動いている間は先へ進まない
++            final long waitStart = System.nanoTime();
++            boolean interrupted = false;
++            while (true) {
++                try {
++                    latch.await();
++                    break;
++                } catch (InterruptedException e) {
++                    interrupted = true;
++                }
++            }
++            if (interrupted) Thread.currentThread().interrupt();
++            TickMonitor.addWait(TickMonitor.Wait.RCT, System.nanoTime() - waitStart);
+         }
+ 
+         // Phase 2: ワーカーが積んだ unsafe ブロックの randomTick をメインスレッドでドレイン
+         // （CraftEventFactory 呼び出しが全てメインスレッドで安全に実行される）
+-        for (java.util.ArrayDeque<Runnable> deferred : ALL_DEFERRED) {
++        for (java.util.ArrayDeque<Runnable> deferred : deferredQueues) {
+             Runnable action;
+             while ((action = deferred.poll()) != null) {
+                 try {
+@@ -421,11 +413,11 @@ public final class RegionizedChunkTicker {
+                 }
+             }
+         }
+-        ALL_DEFERRED.clear();
+ 
+         // ワーカーでエラーが発生した場合はログに記録
+         Throwable t = firstError.get();
+         if (t != null) {
++            TickMonitor.RCT_FAILURES.incrementAndGet();
+             org.apache.logging.log4j.LogManager.getLogger("SuperVertex/RCT")
+                     .error("RCT worker error during chunk tick", t);
+         }
+diff --git a/src/main/java/dev/supervertex/SuperVertexCommand.java b/src/main/java/dev/supervertex/SuperVertexCommand.java
+index 76e535cf28e7bd17cb9faf505e3fec556df48143..b2a7af206114d63b85864bd79bcb2b5b2ea0e7aa 100644
+--- a/src/main/java/dev/supervertex/SuperVertexCommand.java
++++ b/src/main/java/dev/supervertex/SuperVertexCommand.java
+@@ -1,6 +1,7 @@
+ package dev.supervertex;
+ 
+ import com.mojang.brigadier.CommandDispatcher;
++import com.mojang.brigadier.arguments.IntegerArgumentType;
+ import net.minecraft.commands.CommandSourceStack;
+ import net.minecraft.commands.Commands;
+ import net.minecraft.network.chat.Component;
+@@ -11,14 +12,66 @@ public class SuperVertexCommand {
+                 .requires(listener -> listener.hasPermission(4, "supervertex.command"))
+                 .then(Commands.literal("reload")
+                         .executes(context -> {
+-                            SuperVertexConfig.reload();
+-                            context.getSource().sendSuccess(
+-                                Component.literal("[SuperVertex] Configuration reloaded."),
+-                                false
+-                            );
++                            try {
++                                SuperVertexConfig.reload();
++                            } catch (RuntimeException ex) {
++                                org.bukkit.Bukkit.getLogger().log(java.util.logging.Level.SEVERE, "[SuperVertex] Reload failed", ex);
++                                context.getSource().sendFailure(Component.literal("[SuperVertex] Reload failed, keeping the current settings. See the console for details."));
++                                return 0;
++                            }
++                            send(context.getSource(), "[SuperVertex] Configuration reloaded.");
++                            if (SuperVertexThreadPool.TRACKER_POOL.getParallelism() != SuperVertexConfig.asyncThreadPoolSize) {
++                                send(context.getSource(), "async-thread-pool-size takes effect after a restart (running with "
++                                    + SuperVertexThreadPool.TRACKER_POOL.getParallelism() + ", configured " + SuperVertexConfig.asyncThreadPoolSize + ").");
++                            }
+                             return 1;
+                         })
+                 )
++                .then(Commands.literal("health").executes(context -> {
++                    TickMonitor.health().forEach(line -> send(context.getSource(), line));
++                    return 1;
++                }))
++                .then(Commands.literal("slow")
++                        .executes(context -> slow(context.getSource(), 10))
++                        .then(Commands.argument("count", IntegerArgumentType.integer(1, 50))
++                                .executes(context -> slow(context.getSource(), IntegerArgumentType.getInteger(context, "count"))))
++                )
++                .then(Commands.literal("diagnostics").executes(context -> {
++                    diagnostics(context.getSource());
++                    return 1;
++                }))
+         );
+     }
++
++    private static int slow(CommandSourceStack source, int count) {
++        TickMonitor.slow(count).forEach(line -> send(source, line));
++        return 1;
++    }
++
++    private static void diagnostics(CommandSourceStack source) {
++        send(source, "Tracker: " + state(SuperVertexConfig.asyncEntityTracker) + ", threads " + SuperVertexThreadPool.TRACKER_POOL.getParallelism()
++            + " (configured " + SuperVertexConfig.asyncThreadPoolSize + "), queued " + SuperVertexThreadPool.TRACKER_POOL.getQueuedTaskCount()
++            + ", failures " + TickMonitor.TRACKER_FAILURES.get());
++        send(source, "RCT: " + state(SuperVertexConfig.regionizedChunkTicking) + ", threads " + SuperVertexThreadPool.RCT_POOL.getParallelism()
++            + ", failures " + TickMonitor.RCT_FAILURES.get());
++        send(source, "Async player save: " + state(SuperVertexConfig.asyncPlayerSave) + ", pending " + PlayerSaveQueue.INSTANCE.pendingCount()
++            + ", failures " + PlayerSaveQueue.INSTANCE.failureCount());
++        send(source, "Hopper throttle: " + throttle(SuperVertexConfig.hopperThrottle, SuperVertexConfig.hopperThrottleTickRate, SuperVertexConfig.hopperThrottleNearChunks));
++        send(source, "Block entity throttle: " + throttle(SuperVertexConfig.blockEntityThrottle, SuperVertexConfig.blockEntityThrottleTickRate, SuperVertexConfig.blockEntityThrottleNearChunks));
++        send(source, "Item throttle: " + throttle(SuperVertexConfig.itemEntityThrottle, SuperVertexConfig.itemEntityThrottleTickRate, SuperVertexConfig.itemEntityThrottleNearChunks));
++        send(source, "Dynamic random tick speed: " + state(SuperVertexConfig.dynamicRandomTickSpeed) + ", selector cache: " + state(SuperVertexConfig.entitySelectorCache)
++            + ", mob spawn throttle: " + SuperVertexConfig.mobSpawnThrottleTicks);
++    }
++
++    private static String state(boolean enabled) {
++        return enabled ? "on" : "off";
++    }
++
++    private static String throttle(boolean enabled, int rate, int nearChunks) {
++        return enabled ? "on, every " + rate + " ticks beyond " + nearChunks + " chunks" : "off";
++    }
++
++    private static void send(CommandSourceStack source, String text) {
++        source.sendSuccess(Component.literal(text), false);
++    }
+ }
+diff --git a/src/main/java/dev/supervertex/SuperVertexConfig.java b/src/main/java/dev/supervertex/SuperVertexConfig.java
+index 9f1af6aafef4e7f78a43e9a770bbb1aaa39f754e..3eccd45313243ff7925dd3838bf7dab974a9fed7 100644
+--- a/src/main/java/dev/supervertex/SuperVertexConfig.java
++++ b/src/main/java/dev/supervertex/SuperVertexConfig.java
+@@ -25,16 +25,21 @@ public class SuperVertexConfig {
+     public static YamlConfiguration config;
+     public static int version;
+ 
++    /** 起動時の初期値。再読み込みで現在の値を初期値と取り違えないように覚えておく。 */
++    private static final java.util.Map<String, Object> DEFAULTS = new java.util.HashMap<>();
++
+     public static void init(File configFile) {
+-        CONFIG_FILE = configFile;
+-        config = new YamlConfiguration();
+-        try {
+-            config.load(CONFIG_FILE);
+-        } catch (IOException ignore) {
+-        } catch (InvalidConfigurationException ex) {
+-            Bukkit.getLogger().log(Level.SEVERE, "Could not load supervertex.yml, please correct your syntax errors", ex);
+-            throw Throwables.propagate(ex);
++        final YamlConfiguration loaded = new YamlConfiguration();
++        if (configFile.exists()) {
++            // 読めなかったファイルを初期値で上書きしないよう、失敗したらここで止める
++            try {
++                loaded.load(configFile);
++            } catch (IOException | InvalidConfigurationException ex) {
++                throw new IllegalStateException("Could not load " + configFile + ", please check the file", ex);
++            }
+         }
++        CONFIG_FILE = configFile;
++        config = loaded;
+         config.options().header(HEADER);
+         config.options().copyDefaults(true);
+ 
+@@ -72,21 +77,30 @@ public class SuperVertexConfig {
+         config.set(path, val);
+     }
+ 
+-    private static boolean getBoolean(String path, boolean def) {
++    private static boolean getBoolean(String path, boolean current) {
++        final boolean def = (Boolean) DEFAULTS.computeIfAbsent(path, key -> current);
+         config.addDefault(path, def);
+         return config.getBoolean(path, config.getBoolean(path));
+     }
+ 
+-    private static int getInt(String path, int def) {
++    private static int getInt(String path, int current) {
++        final int def = (Integer) DEFAULTS.computeIfAbsent(path, key -> current);
+         config.addDefault(path, def);
+         return config.getInt(path, config.getInt(path));
+     }
+ 
+-    private static double getDouble(String path, double def) {
++    private static double getDouble(String path, double current) {
++        final double def = (Double) DEFAULTS.computeIfAbsent(path, key -> current);
+         config.addDefault(path, def);
+         return config.getDouble(path, config.getDouble(path));
+     }
+ 
++    /** 半径（チャンク数）。集合の大きさは半径の 2 乗で増えるため、視距離の上限で止める。 */
++    private static int clampNearChunks(String name, int value) {
++        if (value > 32) Bukkit.getLogger().warning("[SuperVertex] " + name + " is a radius in chunks. Using 32 instead of " + value);
++        return Math.max(0, Math.min(32, value));
++    }
++
+     // =========================================================
+     // Performance: Thread Pool
+     // =========================================================
+@@ -342,10 +356,9 @@ public class SuperVertexConfig {
+     // =========================================================
+ 
+     /**
+-     * セレクタ文字列をキーに、同一 tick 内の EntitySelector の結果を再利用するか。
+-     * tag・スコア・NBT の変更は無効化の対象外のため、同じ tick 内で状態を変えながら
+-     * 同一セレクタ文字列を繰り返し使う function では古い結果を返しうる。
+-     * デフォルト: false（バニラ互換を優先）
++     * 同一 tick 内で、セレクタの候補になるエンティティの一覧を種類ごとに再利用するか。
++     * tag・スコア・NBT などの条件と並び順は毎回評価するので、結果は無効時と変わらない。
++     * デフォルト: false
+      */
+     public static boolean entitySelectorCache = false;
+ 
+@@ -377,7 +390,7 @@ public class SuperVertexConfig {
+ 
+     private static void blockEntityThrottleNearChunks() {
+         blockEntityThrottleNearChunks = getInt("performance.block-entity-throttle-near-chunks", blockEntityThrottleNearChunks);
+-        if (blockEntityThrottleNearChunks < 0) blockEntityThrottleNearChunks = 0;
++        blockEntityThrottleNearChunks = clampNearChunks("blockEntityThrottleNearChunks", blockEntityThrottleNearChunks);
+     }
+ 
+     /**
+@@ -416,7 +429,7 @@ public class SuperVertexConfig {
+ 
+     private static void hopperThrottleNearChunks() {
+         hopperThrottleNearChunks = getInt("performance.hopper-throttle-near-chunks", hopperThrottleNearChunks);
+-        if (hopperThrottleNearChunks < 0) hopperThrottleNearChunks = 0;
++        hopperThrottleNearChunks = clampNearChunks("hopperThrottleNearChunks", hopperThrottleNearChunks);
+     }
+ 
+     /**
+@@ -468,7 +481,7 @@ public class SuperVertexConfig {
+ 
+     private static void itemEntityThrottleNearChunks() {
+         itemEntityThrottleNearChunks = getInt("performance.item-entity-throttle-near-chunks", itemEntityThrottleNearChunks);
+-        if (itemEntityThrottleNearChunks < 0) itemEntityThrottleNearChunks = 0;
++        itemEntityThrottleNearChunks = clampNearChunks("itemEntityThrottleNearChunks", itemEntityThrottleNearChunks);
+     }
+ 
+     /**
+diff --git a/src/main/java/dev/supervertex/SuperVertexTickScheduler.java b/src/main/java/dev/supervertex/SuperVertexTickScheduler.java
+index 2c0b4ebc735c6100d5988e88be98a5d1d96c2afd..ac454bb191de517289a6163b5a2dd17461245dfd 100644
+--- a/src/main/java/dev/supervertex/SuperVertexTickScheduler.java
++++ b/src/main/java/dev/supervertex/SuperVertexTickScheduler.java
+@@ -42,6 +42,20 @@ public final class SuperVertexTickScheduler {
+     // 判定ヘルパー
+     // =========================================================
+ 
++    /**
++     * 自然スポーンの当番判定。カテゴリの抽選が行われる tick にだけ呼ぶこと。
++     *
++     * 時刻をそのまま割ると、抽選間隔（動物なら 400 tick）と周期が干渉して一度も当番が来ない
++     * チャンクができる。そこで「何回目の抽選か」を数えて割り当てる。
++     * 抽選間隔が周期以上のカテゴリは、もともと十分まれなので間引かない。
++     */
++    public static boolean isSpawnTurn(long chunkKey, long categoryInterval, int period, long gameTime) {
++        final long interval = Math.max(1L, categoryInterval);
++        final long turns = (period + interval - 1) / interval;
++        if (turns <= 1) return true;
++        return Math.floorMod(gameTime / interval, turns) == Math.floorMod(it.unimi.dsi.fastutil.HashCommon.mix(chunkKey), turns);
++    }
++
+     /**
+      * 要素固有のハッシュ値と位相オフセットを使って、今 tick がこの要素の当番かを判定する。
+      *
+diff --git a/src/main/java/dev/supervertex/TickMonitor.java b/src/main/java/dev/supervertex/TickMonitor.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d1c58ad0a0df2a03fdcea42461d611ce93d1b2c3
+--- /dev/null
++++ b/src/main/java/dev/supervertex/TickMonitor.java
+@@ -0,0 +1,140 @@
++package dev.supervertex;
++
++import java.time.Instant;
++import java.time.ZoneId;
++import java.time.format.DateTimeFormatter;
++import java.util.ArrayDeque;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++import java.util.concurrent.atomic.AtomicLong;
++
++/**
++ * TPS が戻った後でも、短い停止の原因を追えるようにする記録。
++ *
++ * 記録も参照もメインスレッドだけで行う。文字列を作るのは閾値を超えた時だけ。
++ */
++public final class TickMonitor {
++
++    private TickMonitor() {}
++
++    /** メインスレッドが他のスレッドを待った時間の内訳。 */
++    public enum Wait { TRACKER, RCT, PLAYER_SAVE }
++
++    public static final long SLOW_TASK_NANOS = 25_000_000L;
++    public static final long SLOW_TICK_NANOS = 50_000_000L;
++    private static final int WINDOW = 6000; // 20 TPS で 5 分
++    private static final int HISTORY = 256;
++    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault());
++
++    public static final AtomicLong TRACKER_FAILURES = new AtomicLong();
++    public static final AtomicLong RCT_FAILURES = new AtomicLong();
++
++    private static final long[] TICKS = new long[WINDOW];
++    private static int recorded = 0;
++    private static final long[] WAITS = new long[Wait.values().length];
++    private static final ArrayDeque<Slow> SLOW = new ArrayDeque<>(HISTORY);
++    private static volatile Thread mainThread;
++    private static long tickStart;
++
++    private static final class Slow {
++        final long time = System.currentTimeMillis();
++        final int tick;
++        final String name;
++        final long nanos;
++        long tickNanos = -1L;
++
++        Slow(int tick, String name, long nanos) {
++            this.tick = tick;
++            this.name = name;
++            this.nanos = nanos;
++        }
++    }
++
++    public static void startTick() {
++        mainThread = Thread.currentThread();
++        Arrays.fill(WAITS, 0L);
++        tickStart = System.nanoTime();
++    }
++
++    public static void endTick(int tick) {
++        final long nanos = System.nanoTime() - tickStart;
++        TICKS[recorded++ % WINDOW] = nanos;
++        if (recorded == WINDOW * 2) recorded = WINDOW; // 添字を保ったまま桁あふれを防ぐ
++
++        for (var iterator = SLOW.descendingIterator(); iterator.hasNext(); ) {
++            Slow slow = iterator.next();
++            if (slow.tickNanos != -1L) break;
++            slow.tickNanos = nanos;
++        }
++        if (nanos >= SLOW_TICK_NANOS) {
++            StringBuilder name = new StringBuilder("whole tick");
++            for (Wait wait : Wait.values()) {
++                if (WAITS[wait.ordinal()] >= 1_000_000L) {
++                    name.append(", waited for ").append(wait).append(' ').append(millis(WAITS[wait.ordinal()]));
++                }
++            }
++            Slow slow = new Slow(tick, name.toString(), nanos);
++            slow.tickNanos = nanos;
++            add(slow);
++        }
++    }
++
++    public static void addWait(Wait wait, long nanos) {
++        if (Thread.currentThread() == mainThread) WAITS[wait.ordinal()] += nanos;
++    }
++
++    public static void recordTask(int tick, String plugin, int taskId, Class<?> type, long nanos) {
++        if (nanos < SLOW_TASK_NANOS) return;
++        add(new Slow(tick, plugin + " task #" + taskId + " (" + (type == null ? "unknown" : type.getName()) + ")", nanos));
++    }
++
++    private static void add(Slow slow) {
++        if (SLOW.size() == HISTORY) SLOW.removeFirst();
++        SLOW.addLast(slow);
++    }
++
++    public static List<String> health() {
++        final int size = Math.min(recorded, WINDOW);
++        List<String> lines = new ArrayList<>();
++        if (size == 0) {
++            lines.add("No ticks recorded yet.");
++        } else {
++            long[] sorted = Arrays.copyOf(TICKS, size);
++            Arrays.sort(sorted);
++            lines.add("MSPT over the last " + size + " ticks: p50 " + millis(percentile(sorted, 50)) + ", p95 " + millis(percentile(sorted, 95))
++                + ", p99 " + millis(percentile(sorted, 99)) + ", max " + millis(sorted[size - 1]));
++            lines.add("Ticks over 50 ms: " + countOver(sorted, 50) + ", over 100 ms: " + countOver(sorted, 100) + ", over 500 ms: " + countOver(sorted, 500));
++        }
++        PlayerSaveQueue saves = PlayerSaveQueue.INSTANCE;
++        lines.add("Player saves pending: " + saves.pendingCount() + " (oldest " + saves.oldestPendingMillis() + " ms), failed: " + saves.failureCount());
++        lines.add("Tracker failures: " + TRACKER_FAILURES.get() + ", RCT failures: " + RCT_FAILURES.get());
++        return lines;
++    }
++
++    public static List<String> slow(int limit) {
++        List<Slow> entries = new ArrayList<>(SLOW);
++        entries.sort((a, b) -> Long.compare(b.nanos, a.nanos));
++        List<String> lines = new ArrayList<>();
++        for (Slow slow : entries.subList(0, Math.min(limit, entries.size()))) {
++            lines.add(TIME.format(Instant.ofEpochMilli(slow.time)) + " tick " + slow.tick + ": " + millis(slow.nanos) + " " + slow.name
++                + (slow.tickNanos == slow.nanos ? "" : " [tick total " + (slow.tickNanos < 0 ? "pending" : millis(slow.tickNanos)) + "]"));
++        }
++        if (lines.isEmpty()) lines.add("Nothing slow recorded (tasks over 25 ms, ticks over 50 ms).");
++        return lines;
++    }
++
++    static long percentile(long[] sorted, int percent) {
++        return sorted[Math.max(0, (int) Math.ceil(sorted.length * percent / 100.0) - 1)];
++    }
++
++    private static int countOver(long[] sorted, long millis) {
++        int count = 0;
++        for (int i = sorted.length - 1; i >= 0 && sorted[i] > millis * 1_000_000L; i--) count++;
++        return count;
++    }
++
++    private static String millis(long nanos) {
++        return String.format(java.util.Locale.ROOT, "%.1f ms", nanos / 1_000_000.0);
++    }
++}
+diff --git a/src/main/java/net/minecraft/commands/arguments/selector/EntitySelector.java b/src/main/java/net/minecraft/commands/arguments/selector/EntitySelector.java
+index 3e0f9b6bf3a2b6d47173ffa72ed0663efcf14d8b..3aa944fccdfd665314ce6fa0fa414c06fc4e8522 100644
+--- a/src/main/java/net/minecraft/commands/arguments/selector/EntitySelector.java
++++ b/src/main/java/net/minecraft/commands/arguments/selector/EntitySelector.java
+@@ -54,9 +54,6 @@ public class EntitySelector {
+     private final UUID entityUUID;
+     private final EntityTypeTest<Entity, ?> type;
+     private final boolean usesSelector;
+-    // SuperVertex start - per-tick EntitySelector cache
+-    @Nullable String _svRawSelector = null;
+-    // SuperVertex end
+ 
+     public EntitySelector(int count, boolean includesNonPlayers, boolean localWorldOnly, Predicate<Entity> basePredicate, MinMaxBounds.Doubles distance, Function<Vec3, Vec3> positionOffset, @Nullable AABB box, BiConsumer<Vec3, List<? extends Entity>> sorter, boolean senderOnly, @Nullable String playerName, @Nullable UUID uuid, @Nullable EntityType<?> type, boolean usesAt) {
+         this.maxResults = count;
+@@ -121,24 +118,6 @@ public class EntitySelector {
+ 
+     private List<? extends Entity> findEntitiesRaw(CommandSourceStack source) throws CommandSyntaxException {
+         this.checkPermissions(source);
+-        // SuperVertex start - per-tick EntitySelector cache
+-        // キャッシュ条件: 距離指定なし・AABBなし・単一ワールド・@s/@p名前/UUID指定なし・dirty フラグなし
+-        if (dev.supervertex.SuperVertexConfig.entitySelectorCache && this._svRawSelector != null
+-                && this.range.isAny()
+-                && this.aabb == null
+-                && this.worldLimited
+-                && !this.currentEntity
+-                && this.playerName == null
+-                && this.entityUUID == null) {
+-            net.minecraft.server.level.ServerLevel _svLevel = source.getLevel();
+-            if (!_svLevel._svSelectorCacheDirty) {
+-                @SuppressWarnings("unchecked")
+-                java.util.List<? extends Entity> _svCached = _svLevel._svSelectorCache.get(this._svRawSelector);
+-                if (_svCached != null) return _svCached;
+-                // キャッシュミス: 後でputするためフォールスルー
+-            }
+-        }
+-        // SuperVertex end
+         if (!this.includesEntities) {
+             return this.findPlayers(source);
+         } else if (this.playerName != null) {
+@@ -182,19 +161,7 @@ public class EntitySelector {
+                     }
+                 }
+ 
+-                java.util.List<? extends Entity> _svResult = this.sortAndLimit(vec3d, list);
+-                // SuperVertex start - per-tick EntitySelector cache: キャッシュ条件を満たす場合は格納
+-                if (dev.supervertex.SuperVertexConfig.entitySelectorCache && this._svRawSelector != null
+-                        && this.range.isAny()
+-                        && this.aabb == null
+-                        && this.worldLimited) {
+-                    net.minecraft.server.level.ServerLevel _svLevel = source.getLevel();
+-                    if (!_svLevel._svSelectorCacheDirty) {
+-                        _svLevel._svSelectorCache.put(this._svRawSelector, _svResult);
+-                    }
+-                }
+-                // SuperVertex end
+-                return _svResult;
++                return this.sortAndLimit(vec3d, list);
+             }
+         }
+     }
+@@ -205,6 +172,15 @@ public class EntitySelector {
+         if (entities.size() < i) {
+             if (this.aabb != null) {
+                 world.getEntities(this.type, this.aabb.move(pos), predicate, entities, i);
++            // SuperVertex start - per-tick EntitySelector cache
++            } else if (dev.supervertex.SuperVertexConfig.entitySelectorCache) {
++                for (Entity entity : world.getSelectorCandidates(this.type)) {
++                    if (predicate.test(entity)) {
++                        entities.add(entity);
++                        if (entities.size() >= i) break;
++                    }
++                }
++            // SuperVertex end
+             } else {
+                 world.getEntities(this.type, predicate, entities, i);
+             }
+diff --git a/src/main/java/net/minecraft/commands/arguments/selector/EntitySelectorParser.java b/src/main/java/net/minecraft/commands/arguments/selector/EntitySelectorParser.java
+index 50bef1b1d66c5c6894b2464f2427fd7e502c6a0e..4cc2ee22369aef22c9bf9d2b244c7278d6db39bb 100644
+--- a/src/main/java/net/minecraft/commands/arguments/selector/EntitySelectorParser.java
++++ b/src/main/java/net/minecraft/commands/arguments/selector/EntitySelectorParser.java
+@@ -71,7 +71,6 @@ public class EntitySelectorParser {
+     };
+     private final StringReader reader;
+     private final boolean allowSelectors;
+-    private int _svStartCursor; // SuperVertex - per-tick selector cache
+     private int maxResults;
+     private boolean includesEntities;
+     private boolean worldLimited;
+@@ -127,7 +126,6 @@ public class EntitySelectorParser {
+     public EntitySelectorParser(StringReader reader, boolean atAllowed, boolean parsingEntityArgumentSuggestions) {
+         this.parsingEntityArgumentSuggestions = parsingEntityArgumentSuggestions;
+         // Paper end
+-        this._svStartCursor = reader.getCursor(); // SuperVertex - per-tick selector cache
+         this.distance = MinMaxBounds.Doubles.ANY;
+         this.level = MinMaxBounds.Ints.ANY;
+         this.rotX = WrappedMinMaxBounds.ANY;
+@@ -168,11 +166,7 @@ public class EntitySelectorParser {
+             };
+         }
+ 
+-        EntitySelector _svSelector = new EntitySelector(this.maxResults, this.includesEntities, this.worldLimited, this.predicate, this.distance, function, axisalignedbb, this.order, this.currentEntity, this.playerName, this.entityUUID, this.type, this.usesSelectors);
+-        // SuperVertex start - per-tick selector cache: パース済み生文字列を格納
+-        _svSelector._svRawSelector = this.reader.getString().substring(this._svStartCursor, this.reader.getCursor());
+-        // SuperVertex end
+-        return _svSelector;
++        return new EntitySelector(this.maxResults, this.includesEntities, this.worldLimited, this.predicate, this.distance, function, axisalignedbb, this.order, this.currentEntity, this.playerName, this.entityUUID, this.type, this.usesSelectors);
+     }
+ 
+     private AABB createAabb(double x, double y, double z) {
+diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/java/net/minecraft/server/MinecraftServer.java
+index 2044ce7d7954b4e6af3049b8f8fb55bd0062bd99..ecf37095cd72bb29cca791b3f360d3fda3c72c5a 100644
+--- a/src/main/java/net/minecraft/server/MinecraftServer.java
++++ b/src/main/java/net/minecraft/server/MinecraftServer.java
+@@ -1421,6 +1421,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         });
+         //isOversleep = false;MinecraftTimings.serverOversleep.stopTiming(); // Purpur
+         // Paper end
++        dev.supervertex.TickMonitor.startTick(); // SuperVertex - 次の tick までの空き時間は含めない
+         new com.destroystokyo.paper.event.server.ServerTickStartEvent(this.tickCount+1).callEvent(); // Paper
+ 
+         ++this.tickCount;
+@@ -1464,6 +1465,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         new com.destroystokyo.paper.event.server.ServerTickEndEvent(this.tickCount, ((double)(endTime - lastTick) / 1000000D), remaining).callEvent();
+         // Paper end
+         //this.profiler.push("tallying"); // Purpur
++        dev.supervertex.TickMonitor.endTick(this.tickCount); // SuperVertex
+         long j = this.tickTimes[this.tickCount % 100] = Util.getNanos() - i;
+ 
+         this.averageTickTime = this.averageTickTime * 0.8F + (float) j / 1000000.0F * 0.19999999F;
+diff --git a/src/main/java/net/minecraft/server/level/ChunkMap.java b/src/main/java/net/minecraft/server/level/ChunkMap.java
+index e668dcdd7dcbebc38fa00bd1719d0af90fb2414c..36841207db39b04bc6f43592a1cf9a4bd9f7dbe8 100644
+--- a/src/main/java/net/minecraft/server/level/ChunkMap.java
++++ b/src/main/java/net/minecraft/server/level/ChunkMap.java
+@@ -1271,7 +1271,7 @@ public class ChunkMap extends ChunkStorage implements ChunkHolder.PlayerProvider
+             // Packet sends go through Netty which is thread-safe.
+             // SuperVertex - reuse trackerSnapshotBuffer to avoid per-tick ArrayList allocation
+             trackerSnapshotBuffer.clear();
+-            trackerSnapshotBuffer.addAll(this.entityMap.values());
++            for (TrackedEntity tracker : this.entityMap.values()) trackerSnapshotBuffer.add(tracker); // addAll は一時配列を作る
+             java.util.List<TrackedEntity> snapshot = trackerSnapshotBuffer;
+             // 失敗は対象ごとに受け止める。1 件の例外で全件を送り直すことはしない。
+             java.util.concurrent.ForkJoinTask<?> task = dev.supervertex.SuperVertexThreadPool.TRACKER_POOL.submit(() ->
+@@ -1289,6 +1289,7 @@ public class ChunkMap extends ChunkStorage implements ChunkHolder.PlayerProvider
+                 })
+             );
+             // スナップショットを次の tick で再利用するため、割り込まれても必ず全件の終了を待つ
++            final long waitStart = System.nanoTime();
+             boolean interrupted = false;
+             while (true) {
+                 try {
+@@ -1302,6 +1303,7 @@ public class ChunkMap extends ChunkStorage implements ChunkHolder.PlayerProvider
+                 }
+             }
+             if (interrupted) Thread.currentThread().interrupt();
++            dev.supervertex.TickMonitor.addWait(dev.supervertex.TickMonitor.Wait.TRACKER, System.nanoTime() - waitStart);
+ 
+             ServerEntity pending;
+             while ((pending = this.trackerPendingVelocity.poll()) != null) {
+@@ -1314,6 +1316,7 @@ public class ChunkMap extends ChunkStorage implements ChunkHolder.PlayerProvider
+             }
+             while ((pending = this.trackerFailures.poll()) != null) {
+                 pending.switchToMainThread();
++                dev.supervertex.TickMonitor.TRACKER_FAILURES.incrementAndGet();
+                 this.trackerHasMainThreadOnly = true;
+             }
+             return;
+diff --git a/src/main/java/net/minecraft/server/level/ServerChunkCache.java b/src/main/java/net/minecraft/server/level/ServerChunkCache.java
+index b6011153e30a4c03f7fca6ac6b10e6f57593ac42..74483cc5b84cb7024895c0f459e3108f5ef85ffc 100644
+--- a/src/main/java/net/minecraft/server/level/ServerChunkCache.java
++++ b/src/main/java/net/minecraft/server/level/ServerChunkCache.java
+@@ -85,11 +85,15 @@ public class ServerChunkCache extends ChunkSource {
+     private int playerChunkXZCacheSize = 0; // number of valid entries (pairs)
+     // SuperVertex - adjustedSpeed cache: プレイヤー位置と baseK が同じなら全チャンクの速度は同じ結果になる。
+     // メインスレッドがプリコンピュートし、RCT ワーカーは読み取りのみ（競合なし）。
+-    private long _playerPosCacheFingerprint = Long.MIN_VALUE;
+-    private int  _playerPosCacheBaseK = -1;
++    // 位置だけでなく、計算に使う値がどれか 1 つでも変わったら作り直す。
++    private int[] playerChunkXZNext = new int[0];
++    private int adjustedSpeedBase = -1;
++    private int adjustedSpeedNearChunks = -1;
++    private double adjustedSpeedMinFactor = -1.0;
+     private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap _adjustedSpeedCache =
+             new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap(256, 0.5f);
+     { _adjustedSpeedCache.defaultReturnValue(-1); }
++    private final dev.supervertex.RegionizedChunkTicker.RegionCache rctRegionCache = new dev.supervertex.RegionizedChunkTicker.RegionCache();
+ 
+     public boolean firstRunSpawnCounts = true; // Pufferfish
+     public final java.util.concurrent.atomic.AtomicBoolean _pufferfish_spawnCountsReady = new java.util.concurrent.atomic.AtomicBoolean(false); // Pufferfish - optimize countmobs
+@@ -740,22 +744,23 @@ public class ServerChunkCache extends ChunkSource {
+             if (dev.supervertex.SuperVertexConfig.dynamicRandomTickSpeed) {
+                 java.util.List<net.minecraft.server.level.ServerPlayer> players = this.level.players;
+                 int needed = players.size() * 2;
+-                if (playerChunkXZCache.length < needed) playerChunkXZCache = new int[needed + 8];
+-                playerChunkXZCacheSize = players.size();
++                if (playerChunkXZNext.length < needed) playerChunkXZNext = new int[needed + 8];
+                 for (int _i = 0; _i < players.size(); _i++) {
+                     net.minecraft.server.level.ServerPlayer _p = players.get(_i);
+-                    playerChunkXZCache[_i * 2]     = net.minecraft.core.SectionPos.blockToSectionCoord((int) _p.getX());
+-                    playerChunkXZCache[_i * 2 + 1] = net.minecraft.core.SectionPos.blockToSectionCoord((int) _p.getZ());
++                    playerChunkXZNext[_i * 2]     = net.minecraft.core.SectionPos.blockToSectionCoord(_p.getBlockX());
++                    playerChunkXZNext[_i * 2 + 1] = net.minecraft.core.SectionPos.blockToSectionCoord(_p.getBlockZ());
+                 }
+-                // SuperVertex - speed cache invalidation: プレイヤー位置が変化したらキャッシュを無効化する。
+-                // 位置が同じなら全チャンクの computeAdjustedRandomTickSpeed 結果は同一のため再利用できる。
+-                long _newPosFP = playerChunkXZCacheSize;
+-                for (int _i = 0; _i < playerChunkXZCacheSize * 2; _i++) {
+-                    _newPosFP = Long.rotateLeft(_newPosFP, 17) ^ playerChunkXZCache[_i];
+-                }
+-                if (_newPosFP != _playerPosCacheFingerprint) {
+-                    _playerPosCacheFingerprint = _newPosFP;
+-                    _playerPosCacheBaseK = -1; // baseK も再チェックを強制
++                final int nearChunks = dev.supervertex.SuperVertexConfig.dynamicRandomTickSpeedNearChunks;
++                final double minFactor = dev.supervertex.SuperVertexConfig.dynamicRandomTickSpeedMinFactor;
++                if (k != adjustedSpeedBase || nearChunks != adjustedSpeedNearChunks || minFactor != adjustedSpeedMinFactor
++                        || !Arrays.equals(playerChunkXZNext, 0, needed, playerChunkXZCache, 0, playerChunkXZCacheSize * 2)) {
++                    final int[] previous = playerChunkXZCache;
++                    playerChunkXZCache = playerChunkXZNext;
++                    playerChunkXZNext = previous;
++                    playerChunkXZCacheSize = players.size();
++                    adjustedSpeedBase = k;
++                    adjustedSpeedNearChunks = nearChunks;
++                    adjustedSpeedMinFactor = minFactor;
+                     _adjustedSpeedCache.clear();
+                 }
+             }
+@@ -846,15 +851,9 @@ public class ServerChunkCache extends ChunkSource {
+                     chunk1.incrementInhabitedTime(j);
+                     // SuperVertex start - mob spawn per-chunk 分散スケジューリング
+                     // createState は willSpawnThisTick (throttle 周期) でのみ更新。
+-                    // spawnForChunk はチャンクハッシュで分散: throttle 周期内の異なる tick に各チャンクを割り当てる。
+-                    // → 全チャンクが同一 tick に集中しなくなりスパイクを排除。lastSpawnState は数 tick 程度なら許容範囲。
++                    // spawnForChunk 側で、カテゴリごとの抽選機会を数えてチャンクに当番を割り当てる。
+                     final boolean _spawnThisChunk = flag2
+                         && lastSpawnState != null
+-                        && dev.supervertex.SuperVertexTickScheduler.isActiveTick(
+-                               (int) chunkcoordintpair.toLong(),
+-                               dev.supervertex.SuperVertexTickScheduler.PHASE_MOB_SPAWN,
+-                               dev.supervertex.SuperVertexConfig.mobSpawnThrottleTicks,
+-                               worlddata.getGameTime())
+                         && (!gg.pufferfish.pufferfish.PufferfishConfig.enableAsyncMobSpawning || _pufferfish_spawnCountsReady.get());
+                     if (_spawnThisChunk && (this.spawnEnemies || this.spawnFriendlies) && this.level.getWorldBorder().isWithinBounds(chunkcoordintpair) && this.chunkMap.anyPlayerCloseEnoughForSpawning(holder, chunkcoordintpair, true)) { // Spigot // Paper
+                         NaturalSpawner.spawnForChunk(this.level, chunk1, lastSpawnState, this.spawnFriendlies, this.spawnEnemies, flag1); // Pufferfish
+@@ -903,20 +902,15 @@ public class ServerChunkCache extends ChunkSource {
+             // Phase1 で天候・氷雪は処理済みのため、Section C（randomTick）のみ並列実行する
+             if (rctChunksToTick != null && !rctChunksToTick.isEmpty()) {
+                 final int randomTickSpeed = k; // effectively final for lambda
+-                // SuperVertex - speed cache: baseK 変化で invalidate。
+                 // RCT ワーカー起動前に全チャンク分をメインスレッドでイーガープリコンピュート。
+                 // ワーカーはキャッシュ済み値を読み取るだけ（書き込みなし → 競合なし）。
+                 if (dev.supervertex.SuperVertexConfig.dynamicRandomTickSpeed && randomTickSpeed > 0) {
+-                    if (randomTickSpeed != _playerPosCacheBaseK) {
+-                        _playerPosCacheBaseK = randomTickSpeed;
+-                        _adjustedSpeedCache.clear();
+-                    }
+                     for (LevelChunk _c : rctChunksToTick) {
+                         computeAdjustedRandomTickSpeed(_c.getPos().x, _c.getPos().z, randomTickSpeed);
+                     }
+                 }
+                 java.util.List<java.util.List<LevelChunk>> regions =
+-                    dev.supervertex.RegionizedChunkTicker.buildRegions(rctChunksToTick);
++                    dev.supervertex.RegionizedChunkTicker.buildRegions(rctChunksToTick, rctRegionCache);
+                 dev.supervertex.RegionizedChunkTicker.tickRegionsParallel(regions,
+                     chunk -> this.level.tickChunkRandomOnly(
+                         chunk,
+diff --git a/src/main/java/net/minecraft/server/level/ServerLevel.java b/src/main/java/net/minecraft/server/level/ServerLevel.java
+index 63916c52f2e2c03ffdd7401c1359ca63b5027df4..d974fce827561336b0d5f89e6419bac015a31b4e 100644
+--- a/src/main/java/net/minecraft/server/level/ServerLevel.java
++++ b/src/main/java/net/minecraft/server/level/ServerLevel.java
+@@ -647,8 +647,7 @@ public class ServerLevel extends Level implements WorldGenLevel {
+ 
+     public void tick(BooleanSupplier shouldKeepTicking) {
+         // SuperVertex start - per-tick EntitySelector cache: tick冒頭でリセット
+-        this._svSelectorCacheDirty = false;
+-        this._svSelectorCache.clear();
++        this.selectorCandidates.clear();
+         // SuperVertex end
+         // Paper start - optimise checkDespawn
+         this.playersAffectingSpawning.clear();
+@@ -1136,7 +1135,11 @@ public class ServerLevel extends Level implements WorldGenLevel {
+                 if (inRCT && !dev.supervertex.RegionizedChunkTicker.isBlockSafeForRCT(iblockdata.getBlock())) {
+                     final int fx = j + randomX, fy = randomY, fz = k + randomZ;
+                     final BlockState fs = iblockdata;
+-                    deferredActions.add(() -> fs.randomTick(this, new BlockPos(fx, fy, fz), this.randomTickRandom));
++                    deferredActions.add(() -> {
++                        // 先に実行された処理やイベントで置き換わっていたら、古い状態では tick しない
++                        final BlockPos pos = new BlockPos(fx, fy, fz);
++                        if (this.getBlockStateIfLoaded(pos) == fs) fs.randomTick(this, pos, this.randomTickRandom);
++                    });
+                     continue;
+                 }
+                 iblockdata.randomTick(this, blockposition.set(j + randomX, randomY, k + randomZ), _tickRandom);
+@@ -2827,8 +2830,18 @@ public class ServerLevel extends Level implements WorldGenLevel {
+     // Paper end
+ 
+     // SuperVertex start - per-tick EntitySelector cache
+-    public boolean _svSelectorCacheDirty = false;
+-    public final java.util.HashMap<String, java.util.List<? extends net.minecraft.world.entity.Entity>> _svSelectorCache = new java.util.HashMap<>();
++    // 覚えるのは種類ごとの候補だけ。タグやスコアなど変わりうる条件と並び順は、呼び出しごとに評価する。
++    private final java.util.IdentityHashMap<net.minecraft.world.level.entity.EntityTypeTest<Entity, ?>, List<Entity>> selectorCandidates = new java.util.IdentityHashMap<>();
++
++    public List<Entity> getSelectorCandidates(net.minecraft.world.level.entity.EntityTypeTest<Entity, ?> type) {
++        List<Entity> candidates = this.selectorCandidates.get(type);
++        if (candidates == null) {
++            candidates = new java.util.ArrayList<>();
++            this.getEntities(type, (entity) -> true, candidates);
++            this.selectorCandidates.put(type, candidates);
++        }
++        return candidates;
++    }
+     // SuperVertex end
+ 
+     private final class EntityCallbacks implements LevelCallback<Entity> {
+@@ -2839,7 +2852,7 @@ public class ServerLevel extends Level implements WorldGenLevel {
+ 
+         public void onDestroyed(Entity entity) {
+             ServerLevel.this.getScoreboard().entityRemoved(entity);
+-            ServerLevel.this._svSelectorCacheDirty = true; // SuperVertex - per-tick selector cache
++            ServerLevel.this.selectorCandidates.clear(); // SuperVertex - per-tick selector cache
+         }
+ 
+         public void onTickingStart(Entity entity) {
+@@ -2859,7 +2872,7 @@ public class ServerLevel extends Level implements WorldGenLevel {
+ 
+         public void onTrackingStart(Entity entity) {
+             org.spigotmc.AsyncCatcher.catchOp("entity register"); // Spigot
+-            ServerLevel.this._svSelectorCacheDirty = true; // SuperVertex - per-tick selector cache
++            ServerLevel.this.selectorCandidates.clear(); // SuperVertex - per-tick selector cache
+             // ServerLevel.this.getChunkSource().addEntity(entity); // Paper - moved down below valid=true
+             if (entity instanceof ServerPlayer) {
+                 ServerPlayer entityplayer = (ServerPlayer) entity;
+@@ -2909,6 +2922,7 @@ public class ServerLevel extends Level implements WorldGenLevel {
+ 
+         public void onTrackingEnd(Entity entity) {
+             org.spigotmc.AsyncCatcher.catchOp("entity unregister"); // Spigot
++            ServerLevel.this.selectorCandidates.clear(); // SuperVertex - per-tick selector cache
+             // Spigot start
+             if ( entity instanceof Player )
+             {
+diff --git a/src/main/java/net/minecraft/world/level/NaturalSpawner.java b/src/main/java/net/minecraft/world/level/NaturalSpawner.java
+index 132041362b2707946bd386c88bbdf871a317afb7..26550f4d974f9b534f02d2d3296d86d70304ee52 100644
+--- a/src/main/java/net/minecraft/world/level/NaturalSpawner.java
++++ b/src/main/java/net/minecraft/world/level/NaturalSpawner.java
+@@ -153,6 +153,13 @@ public final class NaturalSpawner {
+             if (!spawnThisTick || limit == 0) {
+                 continue;
+             }
++            // SuperVertex start - mob spawn throttle
++            if (!dev.supervertex.SuperVertexTickScheduler.isSpawnTurn(chunk.getPos().toLong(),
++                    CraftSpawnCategory.isValidForLimits(spawnCategory) ? world.ticksPerSpawnCategory.getLong(spawnCategory) : 1L,
++                    dev.supervertex.SuperVertexConfig.mobSpawnThrottleTicks, worlddata.getGameTime())) {
++                continue;
++            }
++            // SuperVertex end
+ 
+             // Paper start - only allow spawns upto the limit per chunk and update count afterwards
+             int currEntityCount = info.mobCategoryCounts.getInt(enumcreaturetype);
+diff --git a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
+index c49bed43a34549936b5751678f2389c2d9a6e1ec..7ab8e53b4224fa0c819cf587d813ff8e35516dbd 100644
+--- a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
++++ b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
+@@ -479,6 +479,7 @@ public class CraftScheduler implements BukkitScheduler {
+             }
+             if (task.isSync()) {
+                 this.currentTask = task;
++                final long startTime = System.nanoTime(); // SuperVertex
+                 try {
+                     task.run();
+                 } catch (final Throwable throwable) {
+@@ -499,6 +500,7 @@ public class CraftScheduler implements BukkitScheduler {
+                         new ServerExceptionEvent(new ServerSchedulerException(msg, throwable, task)));
+                     // Paper end
+                 } finally {
++                    dev.supervertex.TickMonitor.recordTask(currentTick, task.getOwner().getName(), task.getTaskId(), task.getTaskClass(), System.nanoTime() - startTime); // SuperVertex
+                     this.currentTask = null;
+                 }
+                 this.parsePending();
+diff --git a/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftScore.java b/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftScore.java
+index 3b26793b67282c3a20c023b9c13a2a9b54d5d932..286acd7846efd06f24aa48c1d19fa7169caaeb24 100644
+--- a/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftScore.java
++++ b/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftScore.java
+@@ -41,13 +41,11 @@ final class CraftScore implements Score {
+     public int getScore() throws IllegalStateException {
+         Scoreboard board = this.objective.checkState().board;
+ 
+-        if (board.getTrackedPlayers().contains(entry)) { // Lazy
+-            Map<net.minecraft.world.scores.Objective, net.minecraft.world.scores.Score> scores = board.getPlayerScores(entry);
+-            net.minecraft.world.scores.Score score = scores.get(this.objective.getHandle());
+-            if (score != null) { // Lazy
+-                return score.getScore();
+-            }
++        // SuperVertex start - getTrackedPlayers() は全エントリをコピーするので使わない
++        if (board.hasPlayerScore(entry, this.objective.getHandle())) {
++            return board.getOrCreatePlayerScore(entry, this.objective.getHandle()).getScore();
+         }
++        // SuperVertex end
+ 
+         return 0; // Lazy
+     }
+@@ -61,7 +59,7 @@ final class CraftScore implements Score {
+     public boolean isScoreSet() throws IllegalStateException {
+         Scoreboard board = this.objective.checkState().board;
+ 
+-        return board.getTrackedPlayers().contains(entry) && board.getPlayerScores(entry).containsKey(this.objective.getHandle());
++        return board.hasPlayerScore(entry, this.objective.getHandle()); // SuperVertex
+     }
+ 
+     @Override
+diff --git a/src/test/java/dev/supervertex/PlayerSaveQueueTest.java b/src/test/java/dev/supervertex/PlayerSaveQueueTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bcad6d7b2aa833528a03b485409bc0a6f7309f8c
+--- /dev/null
++++ b/src/test/java/dev/supervertex/PlayerSaveQueueTest.java
+@@ -0,0 +1,82 @@
++package dev.supervertex;
++
++import org.junit.After;
++import org.junit.Test;
++
++import java.util.List;
++import java.util.UUID;
++import java.util.concurrent.CopyOnWriteArrayList;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicInteger;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertTrue;
++
++public class PlayerSaveQueueTest {
++
++    private final ExecutorService executor = Executors.newFixedThreadPool(4);
++    private final PlayerSaveQueue queue = new PlayerSaveQueue(this.executor, 3, 1L);
++    private final UUID player = UUID.randomUUID();
++
++    @After
++    public void shutdown() {
++        this.executor.shutdownNow();
++    }
++
++    @Test(timeout = 10_000)
++    public void timedOutWaitDoesNotLetALaterSaveOvertake() {
++        CountDownLatch disk = new CountDownLatch(1);
++        List<String> written = new CopyOnWriteArrayList<>();
++        this.queue.submit(this.player, List.of(() -> { disk.await(); written.add("A"); }, () -> written.add("A stats")));
++
++        assertFalse(this.queue.await(this.player, 50, TimeUnit.MILLISECONDS));
++        assertTrue(this.queue.isPending(this.player));
++
++        this.queue.submit(this.player, List.of(() -> written.add("B")));
++        assertFalse(this.queue.await(this.player, 50, TimeUnit.MILLISECONDS));
++        disk.countDown();
++        this.queue.join(this.player);
++        assertEquals(List.of("A", "A stats", "B"), written);
++        assertFalse(this.queue.isPending(this.player));
++    }
++
++    @Test(timeout = 10_000)
++    public void slowPlayerDoesNotBlockOthers() {
++        CountDownLatch disk = new CountDownLatch(1);
++        this.queue.submit(this.player, List.of(disk::await));
++        UUID other = UUID.randomUUID();
++        this.queue.submit(other, List.of(() -> {}));
++        assertTrue(this.queue.await(other, 5, TimeUnit.SECONDS));
++        disk.countDown();
++    }
++
++    @Test(timeout = 10_000)
++    public void failedWriteIsRetriedAndCounted() {
++        AtomicInteger attempts = new AtomicInteger();
++        this.queue.submit(this.player, List.of(() -> { if (attempts.incrementAndGet() < 3) throw new java.io.IOException("test"); }));
++        this.queue.join(this.player);
++        assertEquals(3, attempts.get());
++        assertEquals(0, this.queue.failureCount());
++
++        List<String> written = new CopyOnWriteArrayList<>();
++        this.queue.submit(this.player, List.of(() -> { throw new java.io.IOException("test"); }, () -> written.add("stats")));
++        this.queue.join(this.player);
++        assertEquals(1, this.queue.failureCount());
++        assertEquals(List.of("stats"), written);
++    }
++
++    @Test(timeout = 10_000)
++    public void drainWaitsForEverything() {
++        AtomicInteger written = new AtomicInteger();
++        for (int i = 0; i < 200; i++) {
++            this.queue.submit(i % 2 == 0 ? this.player : UUID.randomUUID(), List.of(() -> { Thread.sleep(1); written.incrementAndGet(); }));
++        }
++        this.queue.drain();
++        assertEquals(200, written.get());
++        assertEquals(0, this.queue.pendingCount());
++    }
++}
+diff --git a/src/test/java/dev/supervertex/SuperVertexTickSchedulerTest.java b/src/test/java/dev/supervertex/SuperVertexTickSchedulerTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..35bd0b25cad914b9274b3f4497d79a5f465f5b04
+--- /dev/null
++++ b/src/test/java/dev/supervertex/SuperVertexTickSchedulerTest.java
+@@ -0,0 +1,58 @@
++package dev.supervertex;
++
++import org.junit.Test;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertTrue;
++
++public class SuperVertexTickSchedulerTest {
++
++    @Test
++    public void everyHashGetsExactlyOneTurnPerPeriod() {
++        int farBlock = (64 + 31 * 2234694) * 31 - 59271; // BlockPos(-59271, 64, 2234694).hashCode()
++        int[] hashes = {0, 1, -1, farBlock, Integer.MAX_VALUE, Integer.MAX_VALUE - 1, Integer.MIN_VALUE, Integer.MIN_VALUE + 1};
++        for (int hash : hashes) {
++            for (int phase = 0; phase <= 4; phase++) {
++                for (int period : new int[]{1, 2, 3, 4, 5, 10}) {
++                    for (long start : new long[]{-7L, 0L, Integer.MAX_VALUE}) {
++                        int turns = 0;
++                        for (long tick = start; tick < start + period * 5L; tick++) {
++                            if (SuperVertexTickScheduler.isActiveTick(hash, phase, period, tick)) turns++;
++                        }
++                        assertEquals("hash " + hash + " phase " + phase + " period " + period, 5, turns);
++                    }
++                }
++            }
++        }
++    }
++
++    @Test
++    public void everyChunkGetsSpawnTurnsForEveryCategory() {
++        for (int period = 1; period <= 5; period++) {
++            for (long interval : new long[]{1L, 2L, 3L, 400L}) {
++                long opportunities = 60L;
++                int turnsPerCycle = (int) ((period + interval - 1) / interval);
++                for (int x = -8; x < 8; x++) {
++                    for (int z = -8; z < 8; z++) {
++                        long key = (long) x & 0xffffffffL | ((long) z & 0xffffffffL) << 32;
++                        int turns = 0;
++                        for (long i = 0; i < opportunities; i++) {
++                            if (SuperVertexTickScheduler.isSpawnTurn(key, interval, period, i * interval)) turns++;
++                        }
++                        assertEquals(opportunities / turnsPerCycle, turns);
++                    }
++                }
++            }
++        }
++    }
++
++    @Test
++    public void spawnTurnsDependOnBothCoordinates() {
++        boolean differs = false;
++        for (int z = 0; z < 16; z++) {
++            long key = (long) z << 32;
++            differs |= SuperVertexTickScheduler.isSpawnTurn(key, 1L, 4, 0L) != SuperVertexTickScheduler.isSpawnTurn(0L, 1L, 4, 0L);
++        }
++        assertTrue(differs);
++    }
++}
